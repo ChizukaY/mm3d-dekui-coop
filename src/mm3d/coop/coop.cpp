@@ -16,6 +16,9 @@
 #include "common/file_util.h"
 #include "common/logging/log.h"
 #include "mm3d/coop/coop_config.h"
+#include "mm3d/coop/coop_progress.h"
+#include <ctime>
+#include <filesystem>
 
 namespace MM3D::Coop {
 namespace {
@@ -65,6 +68,27 @@ public:
         return remote;
     }
 
+    bool SyncProgress() const { return active && config.sync_progress; }
+    bool IsActive() const { return active; }
+
+    void PublishProgress(const Progress::Snapshot& snapshot) {
+        std::scoped_lock lock{mutex};
+        outgoing_progress = snapshot;
+        progress_pending = true;
+    }
+
+    std::optional<Progress::Snapshot> TakeRemoteProgress() {
+        std::scoped_lock lock{mutex};
+        if (!remote_progress_new) return {};
+        remote_progress_new = false;
+        return remote_progress;
+    }
+
+    void SetProgressStatus(std::string text) {
+        std::scoped_lock lock{mutex};
+        progress_status = std::move(text);
+    }
+
     void SetPuppet(std::uint32_t actor, unsigned spawns, unsigned failures) {
         std::scoped_lock lock{mutex};
         puppet_actor = actor; puppet_spawns = spawns; puppet_failures = failures;
@@ -104,6 +128,9 @@ public:
                 text += fmt::format("\nSame scene, distance {:.0f}", std::sqrt(dx * dx + dy * dy + dz * dz));
             }
         }
+        if (!progress_status.empty())
+            text += fmt::format("\nProgress ({}): {}", config.sync_progress ? "sync on" : "compare only",
+                                progress_status);
         if (puppet_actor || puppet_spawns || puppet_failures) {
             text += puppet_actor ? fmt::format("\nPuppet: actor {:08X}", puppet_actor) : std::string("\nPuppet: none");
             text += fmt::format(" (spawned {}, failed {})", puppet_spawns, puppet_failures);
@@ -168,6 +195,13 @@ private:
                 std::scoped_lock lock{mutex};
                 remote_name = *name;
             }
+        } else if (*type == PacketType::Progress) {
+            const auto payload = DeserializePayload(PacketType::Progress, bytes);
+            if (auto snapshot = payload ? Progress::FromBytes(*payload) : std::nullopt) {
+                std::scoped_lock lock{mutex};
+                remote_progress = *snapshot;
+                remote_progress_new = true;
+            }
         } else if (auto state = DeserializeState(bytes)) {
             std::scoped_lock lock{mutex};
             remote = *state;
@@ -219,6 +253,10 @@ private:
                     connected = true;
                     SetStatus("connected, waiting for hello");
                     Send(peer, SerializeHello(config.name), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+                    {
+                        std::scoped_lock lock{mutex};
+                        progress_pending = outgoing_progress.has_value();
+                    }
                     break;
                 case ENET_EVENT_TYPE_RECEIVE:
                     Receive(*event.packet);
@@ -248,6 +286,17 @@ private:
                         fresh = true;
                     }
                 }
+                std::optional<Progress::Snapshot> progress;
+                {
+                    std::scoped_lock lock{mutex};
+                    if (progress_pending && outgoing_progress) {
+                        progress = outgoing_progress;
+                        progress_pending = false;
+                    }
+                }
+                if (progress)
+                    Send(peer, SerializePayload(PacketType::Progress, Progress::Bytes(*progress)),
+                         ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
                 if (fresh) {
                     sent_sequence = state.sequence;
                     Send(peer, SerializeState(state), StateChannel, 0); // unreliable, sequenced
@@ -282,6 +331,9 @@ private:
     PlayerState local{}, remote{};
     bool local_valid = false, remote_valid = false;
     std::uint32_t puppet_actor = 0;
+    std::optional<Progress::Snapshot> outgoing_progress, remote_progress;
+    bool progress_pending = false, remote_progress_new = false;
+    std::string progress_status;
     unsigned puppet_spawns = 0, puppet_failures = 0;
     Clock::time_point remote_time{};
     std::atomic<bool> running{false}, active{false};
@@ -304,6 +356,66 @@ std::optional<PlayerState> RemoteForPuppet() {
 
 void ReportPuppet(std::uint32_t actor, unsigned spawns, unsigned failures) {
     Instance().SetPuppet(actor, spawns, failures);
+}
+
+bool SyncProgressEnabled() { return Instance().SyncProgress(); }
+bool Active() { return Instance().IsActive(); }
+void PublishProgress(const Progress::Snapshot& s) { Instance().PublishProgress(s); }
+std::optional<Progress::Snapshot> TakeRemoteProgress() { return Instance().TakeRemoteProgress(); }
+void ProgressStatus(std::string text) { Instance().SetProgressStatus(std::move(text)); }
+
+namespace {
+std::filesystem::path PathOf(const std::string& utf8) {
+    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+}
+std::string Stamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &now);
+#else
+    localtime_r(&now, &tm);
+#endif
+    char text[32];
+    std::strftime(text, sizeof(text), "%Y%m%d-%H%M%S", &tm);
+    return text;
+}
+std::filesystem::path CoopDir() {
+    return PathOf(FileUtil::GetUserPath(FileUtil::UserPath::UserDir)) / "coop";
+}
+const std::string& SessionStamp() {
+    static const std::string stamp = Stamp();
+    return stamp;
+}
+} // namespace
+
+bool BackupSavesOnce() {
+    static int done = -1;
+    if (done >= 0) return done == 1;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto source = PathOf(FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir));
+    const auto target = CoopDir() / ("backup-" + SessionStamp()) / "sdmc";
+    fs::create_directories(target, ec);
+    if (!ec && fs::exists(source, ec))
+        fs::copy(source, target, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+    done = ec ? 0 : 1;
+    if (ec) LOG_ERROR(Core_ARM11, "Co-op: save backup to {} failed: {}", target.string(), ec.message());
+    else LOG_INFO(Core_ARM11, "Co-op: saves backed up to {}", target.string());
+    return done == 1;
+}
+
+void JournalMerge(const std::vector<Progress::Change>& changes, const std::string& note) {
+    std::error_code ec;
+    std::filesystem::create_directories(CoopDir(), ec);
+    std::ofstream out(CoopDir() / ("journal-" + SessionStamp() + ".txt"), std::ios::app);
+    out << Stamp() << " " << note << " (" << changes.size() << " change(s))\n";
+    for (const auto& c : changes)
+        out << fmt::format("  {:<48} @{:08X} {:0{}X} -> {:0{}X}\n", c.field,
+                           Progress::SaveBase + c.offset, c.before, c.size * 2, c.after, c.size * 2);
+    for (const auto& c : changes)
+        LOG_INFO(Core_ARM11, "Co-op merge: {} @{:08X} {:X} -> {:X}", c.field,
+                 Progress::SaveBase + c.offset, c.before, c.after);
 }
 
 std::string OverlayText() {

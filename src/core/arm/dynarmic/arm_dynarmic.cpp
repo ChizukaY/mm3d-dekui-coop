@@ -84,6 +84,7 @@
 #include "mm3d/coop/coop.h"
 #include "mm3d/coop/coop_probe.h"
 #include "mm3d/coop/coop_puppet.h"
+#include "mm3d/coop/coop_sync.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #endif
@@ -205,6 +206,7 @@ public:
     MM3D::ItemPreview::Hook item_preview_hook;
     MM3D::StickControls::Hook stick_controls_hook;
     MM3D::Coop::Puppet coop_puppet;
+    MM3D::Coop::ProgressSync coop_progress;
     struct CoopGuestCall {
         bool active=false;
         MM3D::Coop::SpawnRequest request;
@@ -763,6 +765,7 @@ public:
                     // Co-op M1: read-only player observation, once per game update.
                     const auto local=MM3D::Coop::Probe(guest);
                     MM3D::Coop::OnGameUpdate(local);
+                    coop_progress.Tick(guest,local); // M4: compare / merge story progress
                     if(auto spawn=coop_puppet.Update(guest,local,MM3D::Coop::RemoteForPuppet())) {
                         // Call the game's SpawnActor from this game-thread point:
                         // save every register, set up AAPCS (hard-float) arguments,

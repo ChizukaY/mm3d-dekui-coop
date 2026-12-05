@@ -210,12 +210,109 @@ static void PuppetLifecycle() {
     Require(ShellParam(0) == 4 && ShellParam(1) == 1 && ShellParam(4) == 4, "fierce deity shown as human");
 }
 
+static void ProgressMerge() {
+    namespace P = MM3D::Coop::Progress;
+    P::Snapshot a{}, b{};
+    for (U32 i = 0; i < 55; ++i) a[P::Items + i] = b[P::Items + i] = P::NoItem;
+    a[P::Items + 1] = 1;                        // bow on A
+    b[P::Items + 2] = 2;                        // fire arrows on B
+    b[P::Items + 1] = 1;
+    b[P::Masks + 0] = 0x32;                     // a mask on B
+    b[P::Bottles + 3] = 0x20;                   // B has a bottle with something in it
+    P::Store(a, P::Upgrades, 4, (1u << 0) | (2u << 3) | (1u << 12));
+    P::Store(b, P::Upgrades, 4, (3u << 0) | (1u << 3) | (1u << 20) | (1u << 6)); // pad bit ignored
+    P::Store(a, P::Quest, 4, (1u << 6) | (2u << 28));                 // sonata, 2 pieces
+    P::Store(b, P::Quest, 4, (1u << 0) | (1u << 11) | (1u << 28));    // Odolwa, Saria (ignored), 1 piece
+    P::Store(a, P::HealthMax, 2, 0x50);
+    P::Store(b, P::HealthMax, 2, 0x50);
+    a[P::SwordShield] = 0x11; b[P::SwordShield] = 0x02; P::Store(b, P::RazorHp, 2, 100);
+    P::Store(b, P::OwlStatues, 2, 0x0101);
+    b[P::MagicUnlocked] = 1; b[P::Defence] = 1;
+    b[P::DungeonItems + 0] = 0x06; a[P::DungeonItems + 0] = 0x01; b[P::DungeonItems + 1] = 0x80;
+    b[P::SmallKeys] = 5; b[P::Rupees] = 99; b[P::ItemCounts] = 30;
+
+    auto merged = a;
+    const auto changes = P::Merge(merged, b);
+    Require(!changes.empty(), "merge produced changes");
+    Require(merged[P::Items + 1] == 1 && merged[P::Items + 2] == 2, "item filled, existing kept");
+    Require(merged[P::Masks] == 0x32, "mask filled");
+    Require(merged[P::Bottles + 3] == P::EmptyBottle, "bottle granted empty");
+    const U32 up = P::Load(merged, P::Upgrades, 4);
+    Require((up & 7) == 3 && ((up >> 3) & 7) == 2 && ((up >> 12) & 3) == 1 && ((up >> 20) & 7) == 1 &&
+            !(up & (1u << 6)), "upgrades max per field");
+    const U32 quest = P::Load(merged, P::Quest, 4);
+    Require((quest & 0x41) == 0x41 && !(quest & (1u << 11)) && (quest >> 28) == 2, "quest OR, pieces kept");
+    Require(merged[P::SwordShield] == 0x12 && P::Load(merged, P::RazorHp, 2) == 100, "best sword+shield, razor hp");
+    Require(P::Load(merged, P::OwlStatues, 2) == 0x0101 && merged[P::MagicUnlocked] == 1 && merged[P::Defence] == 1,
+            "owls, magic, defence");
+    Require(merged[P::DungeonItems] == 0x07 && merged[P::DungeonItems + 1] == 0, "map/compass/boss key OR only");
+    Require(merged[P::SmallKeys] == 0 && merged[P::Rupees] == 0 && merged[P::ItemCounts] == 0, "local-only fields untouched");
+    auto again = merged;
+    Require(P::Merge(again, b).empty(), "merge is idempotent");
+    auto reverse = b;
+    P::Merge(reverse, a);
+    Require(reverse[P::Items + 1] == 1 && (P::Load(reverse, P::Quest, 4) & 0x41) == 0x41, "merge is symmetric for union");
+
+    // Heart containers: more containers wins and brings its piece count.
+    P::Store(b, P::HealthMax, 2, 0x60);
+    merged = a;
+    P::Merge(merged, b);
+    Require(P::Load(merged, P::HealthMax, 2) == 0x60 && (P::Load(merged, P::Quest, 4) >> 28) == 1, "health max + pieces");
+    // Never lowers.
+    auto low = b;
+    P::Store(low, P::HealthMax, 2, 0x30);
+    low[P::SwordShield] = 0;
+    merged = a;
+    P::Merge(merged, low);
+    Require(P::Load(merged, P::HealthMax, 2) == 0x50 && merged[P::SwordShield] == 0x11, "nothing lowered");
+
+    // Consumed items are not handed back by the partner.
+    auto before = a, after = a;
+    after[P::Items + 1] = P::NoItem;
+    auto consumed = P::NoneConsumed();
+    P::TrackConsumed(consumed, before, after);
+    merged = after;
+    P::Merge(merged, b, consumed);
+    Require(merged[P::Items + 1] == P::NoItem, "consumed item not refilled");
+    after[P::Items + 1] = 1;
+    P::TrackConsumed(consumed, merged, after);
+    Require(consumed[1] == P::NoItem, "tombstone cleared when slot refilled");
+
+    // Diff logging ignores volatile bytes.
+    auto c = a;
+    c[0x20] ^= 0xff; c[P::HealthNow] ^= 1; c[P::Rupees] ^= 1; c[P::ItemCounts] ^= 1;
+    Require(P::Differences(a, c).empty(), "volatile bytes ignored");
+    c[0x1000] = 1; c[0x1002] = 1; c[0x1010] = 1;
+    const auto ranges = P::Differences(a, c);
+    Require(ranges.size() == 2 && ranges[0] == std::pair<U32, U32>{0x1000, 0x1003}, "nearby bytes grouped");
+    Require(P::DescribeDifferences(a, c).find("2 differing") == 0, "description");
+
+    // Wire format and guest write-back.
+    const auto wire = SerializePayload(PacketType::Progress, P::Bytes(b));
+    Require(PeekType(wire) == PacketType::Progress, "progress packet type");
+    const auto payload = DeserializePayload(PacketType::Progress, wire);
+    Require(payload && P::FromBytes(*payload) == b, "progress round trip");
+    Require(!P::FromBytes(payload->substr(1)), "short snapshot rejected");
+    Memory m;
+    for (U32 i = 0; i < P::SaveSize; i += 4) m.words[P::SaveBase + i] = 0;
+    m.words[P::SaveBase + P::Items] = 0xffffffff;
+    auto captured = P::Capture(m);
+    Require(captured && (*captured)[P::Items] == 0xff, "capture");
+    merged = *captured;
+    P::Snapshot give = merged;
+    give[P::Items + 2] = 2;
+    const auto writes = P::Merge(merged, give);
+    P::Apply(m, writes);
+    Require(m.words[P::SaveBase + P::Items] == 0xff02ffffu, "apply writes only the changed byte");
+}
+
 int main() {
     try {
         Protocol();
         ConfigParsing();
         ProbeMemory();
         PuppetLifecycle();
+        ProgressMerge();
         if (const auto error = LoopbackSelfTest(27591); !error.empty())
             throw std::runtime_error("ENet loopback: " + error);
     } catch (const std::exception& e) {

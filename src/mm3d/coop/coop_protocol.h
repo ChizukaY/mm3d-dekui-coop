@@ -35,7 +35,7 @@ struct PlayerState {
 
 inline constexpr std::uint32_t Magic = 0x504f4f43; // "COOP"
 inline constexpr std::uint8_t Version = 2;
-enum class PacketType : std::uint8_t { Hello = 1, State = 2 };
+enum class PacketType : std::uint8_t { Hello = 1, State = 2, Progress = 3 };
 inline constexpr std::size_t StateSize = 4 + 1 + 1 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 12 + 6 + 2;
 inline constexpr std::size_t MaxName = 32;
 
@@ -112,11 +112,24 @@ inline std::optional<std::string> DeserializeHello(std::string_view bytes) {
     return name;
 }
 
+// Progress: header followed by an opaque payload (the SaveData snapshot).
+inline std::string SerializePayload(PacketType type, std::string_view payload) {
+    Detail::Writer w;
+    Detail::Header(w, type);
+    w.bytes.append(payload);
+    return std::move(w.bytes);
+}
+inline std::optional<std::string_view> DeserializePayload(PacketType type, std::string_view bytes) {
+    Detail::Reader r{bytes};
+    if (!Detail::Header(r, type)) return {};
+    return bytes.substr(r.at);
+}
+
 inline std::optional<PacketType> PeekType(std::string_view bytes) {
     Detail::Reader r{bytes};
     if (r.U32() != Magic || r.U8() != Version) return {};
     const auto type = r.U8();
-    if (!r.ok || (type != std::uint8_t(PacketType::Hello) && type != std::uint8_t(PacketType::State)))
+    if (!r.ok || type < std::uint8_t(PacketType::Hello) || type > std::uint8_t(PacketType::Progress))
         return {};
     return PacketType(type);
 }

@@ -9,6 +9,7 @@
 //   port=27500
 //   name=Player
 //   puppet=1          ; show the partner as a statue in the same scene
+//   sync_progress=0   ; 1 = merge the partner's items/upgrades/quest status
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -25,6 +26,7 @@ struct Config {
     std::uint16_t port = 27500;
     std::string name = "Player";
     bool puppet = true; // M3: show the partner in the world
+    bool sync_progress = false; // M4 phase 2: merge the partner's story progress
 };
 
 namespace Detail {
@@ -68,6 +70,9 @@ inline Config ParseConfig(const std::string& text) {
                 if (port > 0 && port < 65536) config.port = static_cast<std::uint16_t>(port);
             } catch (...) {
             }
+        } else if (key == "sync_progress") {
+            const auto v = Detail::Lower(value);
+            config.sync_progress = v == "1" || v == "true" || v == "yes" || v == "on";
         } else if (key == "puppet") {
             const auto v = Detail::Lower(value);
             config.puppet = !(v == "0" || v == "false" || v == "no" || v == "off");
