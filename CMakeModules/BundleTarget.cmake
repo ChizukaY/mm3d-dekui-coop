@@ -183,6 +183,14 @@ if (BUNDLE_TARGET_EXECUTE)
             foreach (lib_file IN LISTS resolved_deps)
                 message(STATUS "Bundling library ${lib_file}")
                 symlink_safe_copy("${lib_file}" "${lib_dir}")
+                # MSYS2 ships SDL2 as sdl2-compat, whose SDL2.dll loads SDL3.dll at
+                # runtime (LoadLibrary), invisible to the import-table walk above.
+                get_filename_component(lib_name "${lib_file}" NAME)
+                get_filename_component(lib_source_dir "${lib_file}" DIRECTORY)
+                if (WIN32 AND lib_name STREQUAL "SDL2.dll" AND EXISTS "${lib_source_dir}/SDL3.dll")
+                    message(STATUS "Bundling runtime-loaded library ${lib_source_dir}/SDL3.dll (sdl2-compat)")
+                    symlink_safe_copy("${lib_source_dir}/SDL3.dll" "${lib_dir}")
+                endif()
             endforeach()
         endif()
 
