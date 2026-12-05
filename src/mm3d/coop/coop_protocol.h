@@ -34,7 +34,8 @@ struct PlayerState {
 };
 
 inline constexpr std::uint32_t Magic = 0x504f4f43; // "COOP"
-inline constexpr std::uint8_t Version = 2;
+// 3: handshake checks versions (2 had no check). Bump on any wire change.
+inline constexpr std::uint8_t Version = 3;
 enum class PacketType : std::uint8_t { Hello = 1, State = 2, Progress = 3 };
 inline constexpr std::size_t StateSize = 4 + 1 + 1 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 12 + 6 + 2;
 inline constexpr std::size_t MaxName = 32;
@@ -132,6 +133,16 @@ inline std::optional<PacketType> PeekType(std::string_view bytes) {
     if (!r.ok || type < std::uint8_t(PacketType::Hello) || type > std::uint8_t(PacketType::Progress))
         return {};
     return PacketType(type);
+}
+
+// Version of any packet carrying the co-op magic, including other versions:
+// used to report a mismatch instead of silently ignoring the partner.
+inline std::optional<std::uint8_t> PeekVersion(std::string_view bytes) {
+    Detail::Reader r{bytes};
+    if (r.U32() != Magic) return {};
+    const auto version = r.U8();
+    if (!r.ok) return {};
+    return version;
 }
 
 inline const char* FormName(std::uint8_t form) {

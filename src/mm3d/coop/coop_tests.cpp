@@ -1,7 +1,10 @@
 // Copyright 2026 Dekui co-op contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <bit>
+#include <cctype>
 #include <cmath>
+#include <utility>
+#include <vector>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -79,6 +82,87 @@ static void ConfigParsing() {
     Require(ParseConfig("mode=host\nport=99999\n").port == 27500, "invalid port ignored");
     Require(ParseConfig("mode=host\nport=abc\n").port == 27500, "non-numeric port ignored");
     Require(ParseConfig("mode=elsewhere\n").mode == Mode::Off, "unknown mode off");
+    Require(ParseConfig("mode=join\n").mode == Mode::Client, "join is client");
+    const auto defaults = ParseConfig("");
+    Require(defaults.puppet && !defaults.sync_progress && defaults.show_status && !defaults.sync_time,
+            "default toggles");
+
+    // Round trip of everything the Co-op page saves.
+    Config c;
+    c.mode = Mode::Client;
+    c.host = "ABCDE-FGHJK";
+    c.port = 31000;
+    c.name = "Tatl & Tael";
+    c.puppet = false;
+    c.sync_progress = true;
+    c.show_status = false;
+    c.sync_time = true;
+    Require(ParseConfig(FormatConfig(c)) == c, "config round trip");
+    for (Mode mode : {Mode::Off, Mode::Host, Mode::Client}) {
+        c.mode = mode;
+        Require(ParseConfig(FormatConfig(c)).mode == mode, "mode round trip");
+    }
+    // Names that would break the ini file are cleaned.
+    c.name = "  Bad;name#x\t";
+    Require(ParseConfig(FormatConfig(c)).name == "Badnamex", "name cleaned");
+    c.name = std::string(50, 'a');
+    Require(ParseConfig(FormatConfig(c)).name.size() == 32, "name limited");
+    c.name = ";;;";
+    Require(ParseConfig(FormatConfig(c)).name == "Player", "empty name becomes Player");
+}
+
+static void JoinCodes() {
+    const auto code = EncodeJoinCode("192.168.1.20", 27500);
+    Require(code && code->size() == 11 && (*code)[5] == '-', "code shape");
+    const auto back = DecodeJoinCode(*code);
+    Require(back && back->host == "192.168.1.20" && back->port == 27500, "code round trip");
+    // Fixed vector so the format never changes silently between builds.
+    Require(*EncodeJoinCode("0.0.0.1", 1) == "00000-02001", "known vector " + *EncodeJoinCode("0.0.0.1", 1));
+    Require(*EncodeJoinCode("255.255.255.255", 65535) == "7ZZZZ-ZZZZZ", "all ones");
+    Require(!DecodeJoinCode("ZZZZZ-ZZZZZ"), "more than 48 bits rejected");
+    for (const auto& [ip, port] : std::vector<std::pair<std::string, std::uint16_t>>{
+             {"10.0.0.2", 27500}, {"100.64.12.7", 1}, {"26.1.2.3", 65535}, {"172.16.254.1", 28001}}) {
+        const auto t = DecodeJoinCode(*EncodeJoinCode(ip, port));
+        Require(t && t->host == ip && t->port == port, "round trip " + ip);
+    }
+    // Typing is forgiving: case, missing dash, spaces, O/I/L look-alikes.
+    std::string lower = *code;
+    for (auto& ch : lower) ch = char(std::tolower((unsigned char)ch));
+    Require(DecodeJoinCode(lower) == back, "lower case");
+    std::string nodash = code->substr(0, 5) + " " + code->substr(6);
+    Require(DecodeJoinCode(nodash) == back, "space instead of dash");
+    const auto zero = *EncodeJoinCode("0.0.0.1", 1);
+    Require(DecodeJoinCode("OOOOO-O2OO1") == DecodeJoinCode(zero), "O read as 0");
+    Require(!DecodeJoinCode("ABCD"), "short code");
+    Require(!DecodeJoinCode("ABCDE-FGHJK-1"), "long code");
+    Require(!DecodeJoinCode("ABCDE-FGH*K"), "bad char");
+    Require(!DecodeJoinCode("00000-00000"), "port 0 rejected");
+    Require(!EncodeJoinCode("192.168.1", 1) && !EncodeJoinCode("1.2.3.256", 1) && !EncodeJoinCode("a.b.c.d", 1),
+            "bad IPs not encoded");
+
+    // What the Join field accepts.
+    Require(ParseJoinTarget(*code, 1) == back, "join target code");
+    const auto ip = ParseJoinTarget(" 192.168.1.20 ", 27500);
+    Require(ip && ip->host == "192.168.1.20" && ip->port == 27500, "join target ip");
+    const auto ip_port = ParseJoinTarget("192.168.1.20:28000", 27500);
+    Require(ip_port && ip_port->port == 28000, "join target ip:port");
+    const auto name = ParseJoinTarget("my-pc.local", 27500);
+    Require(name && name->host == "my-pc.local", "join target host name");
+    Require(!ParseJoinTarget("", 1) && !ParseJoinTarget("1.2.3.4:0", 1) && !ParseJoinTarget("1.2.3.4:x", 1) &&
+            !ParseJoinTarget("1.2.3.4:70000", 1) && !ParseJoinTarget("::1", 1) && !ParseJoinTarget("a b", 1),
+            "bad join targets");
+}
+
+static void VersionCheck() {
+    std::string old = SerializeHello("Old");
+    old[4] = 2;
+    Require(PeekVersion(old) == std::uint8_t(2), "old version seen");
+    Require(!PeekType(old), "old packet not parsed");
+    Require(PeekVersion(SerializeHello("New")) == Version, "current version");
+    Require(!PeekVersion("hello"), "not a co-op packet");
+    PlayerState s;
+    s.day = 2; s.time = 0x4000;
+    Require(ClockMinutes(s) == 2 * 1440 + 360, "clock minutes");
 }
 
 struct Memory {
@@ -325,11 +409,15 @@ int main() {
     try {
         Protocol();
         ConfigParsing();
+        JoinCodes();
+        VersionCheck();
         ProbeMemory();
         PuppetLifecycle();
         ProgressMerge();
         if (const auto error = LoopbackSelfTest(27591); !error.empty())
             throw std::runtime_error("ENet loopback: " + error);
+        if (const auto error = SessionSelfTest(27600); !error.empty())
+            throw std::runtime_error("Session: " + error);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;

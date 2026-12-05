@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 #include "mm3d/coop/coop.h"
+#include "mm3d/coop/coop_ui.h"
 #include <QDir>
 #include <QUuid>
 #include <QDateTime>
@@ -659,6 +660,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
             ImGuiWindowFlags_NoInputs|ImGuiWindowFlags_NoFocusOnAppearing|ImGuiWindowFlags_NoNav);
         ImGui::TextUnformatted(coop.c_str());ImGui::End();
     }
+    Coop::DrawToasts(float(width),float(height));
     #if !defined(ENABLE_MM3D_GAME_FOLDER) && !defined(__ANDROID__)
     if (state.settings.indicator&&!PlayerOverlay()) {
         const auto label = std::string("MM3D DEV | #") +
@@ -1268,6 +1270,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
             if(ImGui::BeginTabItem("Difficulty")){difficulty_controls();ImGui::EndTabItem();}
             if(ImGui::BeginTabItem("Restoration")){restoration_controls();ImGui::EndTabItem();}
             if(ImGui::BeginTabItem("QOL")){qol_controls();ImGui::EndTabItem();}
+            if(ImGui::BeginTabItem("Co-op")){Coop::DrawSettingsTab();ImGui::EndTabItem();}
 #ifndef __ANDROID__
             // Opt-in support tools for packaged builds. Never persist this flag in
             // presentation.json or expose the editor's game-modifying controls.

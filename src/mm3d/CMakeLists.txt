@@ -14,7 +14,7 @@ add_library(mm3d_overlay STATIC overlay.cpp overlay.h settings.cpp settings.h no
 target_sources(mm3d_overlay PRIVATE prompt_layer.cpp prompt_layer.h camera_writer.cpp camera_writer.h scene_effects.cpp scene_effects.h)
 target_sources(mm3d_overlay PRIVATE link_pose_capture.cpp link_pose_capture.h effect_capture.cpp effect_capture.h)
 target_sources(mm3d_overlay PRIVATE profiles.cpp profiles.h classic_saving.cpp classic_saving.h)
-target_sources(mm3d_overlay PRIVATE translation.cpp translation.h)
+target_sources(mm3d_overlay PRIVATE translation.cpp translation.h coop/coop_ui.cpp coop/coop_ui.h)
 target_link_libraries(mm3d_overlay PUBLIC mm3d_imgui PRIVATE citra_common Qt6::Core nihstro-headers)
 
 # Online co-op (coop/): player probe, ENet session and wire protocol.
