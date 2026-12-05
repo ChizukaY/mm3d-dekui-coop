@@ -491,7 +491,11 @@ void PresentWindow::CopyToSwapchain(Frame* frame, bool repeat) {
     }
     const auto pacing_now=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    const auto pacing_deadline=midpoint_pacer.Deadline(pacing_now,frame->interpolated_pair && !repeat);
+    // Fast-forward / turbo (speed limit above 100% or unlimited): never pace
+    // presents, or the presenter would hold the emulator to the display rate.
+    const auto speed_limit=Settings::GetFrameLimit();
+    const bool fast_forward=speed_limit>100 || speed_limit==0;
+    const auto pacing_deadline=midpoint_pacer.Deadline(pacing_now,frame->interpolated_pair && !repeat && !fast_forward);
     if(pacing_deadline>pacing_now) {
         const auto target=std::chrono::steady_clock::time_point{
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -530,8 +534,15 @@ void PresentWindow::CopyToSwapchain(Frame* frame, bool repeat) {
     const bool size_changed =
         swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
     const bool vsync_changed = vsync_enabled != use_vsync;
-    if (vsync_changed || size_changed) [[unlikely]] {
+    // The present mode depends on the speed limit: FIFO caps the emulator at the
+    // display rate, so re-create the swapchain (mailbox) when fast-forward starts
+    // and back to FIFO when it ends.
+    const auto limit_now = Settings::GetFrameLimit();
+    const bool above_full_speed = limit_now > 100 || limit_now == 0;
+    const bool speed_changed = use_vsync && above_full_speed != swapchain_fast;
+    if (vsync_changed || size_changed || speed_changed) [[unlikely]] {
         vsync_enabled = use_vsync;
+        swapchain_fast = above_full_speed;
         recreate_swapchain();
     }
 #endif

@@ -18,4 +18,8 @@ inline std::atomic<int> game_language_status{0}; // 0 idle, 1 pending, 2 saved, 
 inline constexpr bool SupportedLanguage(int value){return value==1||value==2||value==5;}
 inline std::atomic<bool> fullscreen_shortcut{false}, textures_shortcut{false};
 inline std::atomic<bool> controls{false}, fullscreen{false}, quit{false}, about{false};
+// Fast-forward: Tab held during play (frontend) or the F1 toggle (overlay).
+// The overlay applies the emulation speed limit once per presented frame.
+inline std::atomic<bool> fast_forward_held{false}, fast_forward_on{false};
+inline std::atomic<int> fast_forward_percent{400};
 }

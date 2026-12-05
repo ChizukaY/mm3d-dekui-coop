@@ -30,6 +30,7 @@ public:
         }
         if (auto incoming = TakeRemoteProgress()) {
             remote = incoming;
+            Progress::ForgetConsumed(consumed, *remote);
             const auto text = Progress::DescribeDifferences(*now, *remote);
             LOG_INFO(Core_ARM11, "Co-op progress: partner snapshot received, {}", text);
             ProgressStatus(fmt::format("{} differing range(s)", Progress::Differences(*now, *remote).size()));
@@ -39,7 +40,7 @@ public:
         // Safe moment: playing, not paused, settled in the scene (not mid-transition).
         if (local.paused || settled < SettleUpdates) return;
         auto merged = *now;
-        const auto changes = Progress::Merge(merged, *remote, consumed);
+        const auto changes = Progress::Merge(merged, *remote, consumed, std::optional<Progress::U32>(local.scene));
         merge_due = false;
         if (changes.empty()) return;
         if (!BackupSavesOnce()) {

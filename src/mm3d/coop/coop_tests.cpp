@@ -371,17 +371,55 @@ static void ProgressMerge() {
     Require(ranges.size() == 2 && ranges[0] == std::pair<U32, U32>{0x1000, 0x1003}, "nearby bytes grouped");
     Require(P::DescribeDifferences(a, c).find("2 differing") == 0, "description");
 
-    // Scene flag table (SaveData+0x264 + scene*0x20): logged word by word, not merged.
+    // Scene flag table (SaveData+0x24C + scene*0x20): chests and collectibles
+    // are merged, switches and visited rooms are not, nor the scene in play.
     {
         P::Snapshot x{}, y{};
         for (U32 i = 0; i < 55; ++i) x[P::Items + i] = y[P::Items + i] = P::NoItem;
-        Require(P::SceneFlags + 0x17 * P::SceneStride == 0x544, "treasure shop entry");
-        x[0x5a4] = 0x01; y[0x5a4] = 0x03; y[0x548] = 0x10;
-        auto z = x;
-        Require(P::Merge(z, y).empty() && z == x, "scene words are not merged");
+        Require(P::SceneEntry(0x07, P::SceneCollectibles) == 0x33c, "grotto collectible word (logged s06+18)");
+        Require(P::SceneEntry(0x07, 0x18) == 0x344, "grotto rooms word (logged s07+00)");
+        Require(P::SceneFlags + P::SceneCount * P::SceneStride <= P::SaveSize, "table inside the save");
+        const auto put = [](P::Snapshot& s, U32 at, U32 v) { P::Store(s, at, 4, v); };
+        put(y, P::SceneEntry(0x07, P::SceneCollectibles), 0x80); // grotto chest
+        put(y, P::SceneEntry(0x1a, P::SceneChests), 0x01);
+        put(y, P::SceneEntry(0x1a, 0x04), 0x05);                 // switches: local only
+        put(y, P::SceneEntry(0x1a, 0x18), 0x03);                 // rooms: local only
+        put(x, P::SceneEntry(0x1a, P::SceneChests), 0x10);
         const auto text = P::DescribeDifferences(x, y);
-        Require(text.find("s1A+00:1>3") != std::string::npos && text.find("s17+04:0>10") != std::string::npos,
+        Require(text.find("s07.collect:0>80") != std::string::npos && text.find("s1A.rooms:0>3") != std::string::npos,
                 "scene words described: " + text);
+
+        auto z = x;
+        const auto changes = P::Merge(z, y);
+        Require(changes.size() == 2, "two scene words merged");
+        Require(P::Load(z, P::SceneEntry(0x07, P::SceneCollectibles), 4) == 0x80, "grotto chest merged");
+        Require(P::Load(z, P::SceneEntry(0x1a, P::SceneChests), 4) == 0x11, "chest bits ORed");
+        Require(P::Load(z, P::SceneEntry(0x1a, 0x04), 4) == 0 && P::Load(z, P::SceneEntry(0x1a, 0x18), 4) == 0,
+                "switches and rooms stay local");
+        Require(P::Merge(z, y).empty(), "merge is idempotent");
+
+        // Not into the scene being played: the game rewrites it on exit.
+        auto in_grotto = x;
+        const auto skipped = P::Merge(in_grotto, y, P::NoneConsumed(), 0x07u);
+        Require(P::Load(in_grotto, P::SceneEntry(0x07, P::SceneCollectibles), 4) == 0 && skipped.size() == 1,
+                "current scene left alone");
+
+        // A chest this player lost (Song of Time) is not put back...
+        auto consumed = P::NoneConsumed();
+        auto before = x, after = x;
+        put(before, P::SceneEntry(0x07, P::SceneCollectibles), 0x80);
+        P::TrackConsumed(consumed, before, after);
+        auto reset = x;
+        P::Merge(reset, y, consumed);
+        Require(P::Load(reset, P::SceneEntry(0x07, P::SceneCollectibles), 4) == 0, "reset chest not refilled");
+        // ...until the partner has lost it too and earns it again.
+        auto partner_reset = y;
+        put(partner_reset, P::SceneEntry(0x07, P::SceneCollectibles), 0);
+        P::ForgetConsumed(consumed, partner_reset);
+        auto again = x;
+        P::Merge(again, y, consumed);
+        Require(P::Load(again, P::SceneEntry(0x07, P::SceneCollectibles), 4) == 0x80, "earned again, merged");
+
         auto noisy = x;
         noisy[0x124] ^= 1; noisy[0x140] ^= 1; noisy[0x1a84] ^= 1;
         Require(P::Differences(x, noisy).empty(), "frame counters ignored");

@@ -16,7 +16,8 @@
 //   max health/heart pieces, magic, defence, sword/shield: maximum
 //   dungeon map/compass/boss key: OR
 // Ammo, rupees, current health/magic, bottle contents, small keys, time/day
-// and the unidentified event/scene flag arrays stay local.
+// and the unidentified event flag arrays stay local.
+//   per-scene chest and collectible flags: OR (not into the scene being played)
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -40,12 +41,21 @@ inline constexpr U32 HealthMax = 0x136, HealthNow = 0x138, MagicNow = 0x13b, Rup
                      Masks = 0x190, Bottles = 0x1a8, ItemCounts = 0x1af, Upgrades = 0x1f0,
                      Quest = 0x1f4, DungeonItems = 0x1f8, SmallKeys = 0x202;
 inline constexpr std::uint8_t NoItem = 0xff, EmptyBottle = 0x12;
-// Per-scene flag table: 0x20 bytes (8 words) per scene id, at SaveData+0x264.
-// In play, words +0x00 and +0x04 of exactly the scenes a player visited
-// differ from the partner, so +0x00 is not (only) opened chests as first
-// assumed: it behaves like visited-room bits. Nothing in the table is merged
-// until each word is identified; differences are logged word by word.
-inline constexpr U32 SceneFlags = 0x264, SceneStride = 0x20, SceneCount = 120;
+// Per-scene flag table: 120 entries of 0x20 bytes (8 words) at SaveData+0x24C,
+// indexed by scene id, in the OoT/MM order:
+//   +00 chests  +04 switches  +08 switches  +0C cleared rooms
+//   +10 collectibles  +14 ?  +18 visited rooms  +1C ?
+// Play-test evidence (2026-12-05): entering a scene sets +18 (room bits:
+// grotto rooms 9 then 4) and +1C (0x10); scene 0x1A and 0x63 got +00/+04 bits
+// in the same entries; opening the 20-rupee chest in a grotto set scene 07
+// +10 bit 7. The game writes an entry when the player leaves that scene.
+// Merged: chests and collectibles (OR). Switches and the rest stay local.
+inline constexpr U32 SceneFlags = 0x24c, SceneStride = 0x20, SceneCount = 120;
+inline constexpr U32 SceneChests = 0x00, SceneCollectibles = 0x10;
+inline constexpr std::array<U32, 2> SceneMerged{SceneChests, SceneCollectibles};
+inline constexpr std::array<const char*, 8> SceneWordNames{
+    "chest", "switch", "switch2", "cleared", "collect", "w14", "rooms", "w1C"};
+inline constexpr U32 SceneEntry(U32 scene, U32 word) { return SceneFlags + scene * SceneStride + word; }
 // Remains, songs (no Saria/Sun), notebook, lullaby intro. Heart pieces handled apart.
 inline constexpr U32 QuestBits = 0x0105f7cf, HeartPieceShift = 28;
 
@@ -107,7 +117,7 @@ inline std::string DescribeDifferences(const Snapshot& local, const Snapshot& re
         for (U32 w = 0; w < SceneStride; w += 4) {
             const U32 at = SceneFlags + s * SceneStride + w;
             const U32 l = Load(local, at, 4), r = Load(remote, at, 4);
-            if (l != r) scenes += fmt::format(" s{:02X}+{:02X}:{:X}>{:X}", s, w, l, r);
+            if (l != r) scenes += fmt::format(" s{:02X}.{}:{:X}>{:X}", s, SceneWordNames[w / 4], l, r);
         }
     if (!scenes.empty()) text += " | scene words" + scenes;
     for (std::size_t i = 0; i < ranges.size() && i < limit; ++i) {
@@ -138,11 +148,11 @@ inline U32 MaxBits(U32 a, U32 b, unsigned shift, unsigned width) {
 
 // Item/mask values this player used up (e.g. a letter handed over): never
 // refilled from the partner while the partner still holds that same value.
-// Chest bits this player lost (e.g. the Song of Time resets chests) are not
-// put back from the partner either.
+// Chest/collectible bits this player lost (e.g. the Song of Time resets
+// chests) are not put back from the partner either.
 struct Consumed {
     std::array<std::uint8_t, 48> items{};
-    std::array<U32, SceneCount> chests{};
+    std::array<std::array<U32, SceneMerged.size()>, SceneCount> scene_bits{};
     std::uint8_t& operator[](std::size_t i) { return items[i]; }
     std::uint8_t operator[](std::size_t i) const { return items[i]; }
 };
@@ -155,16 +165,29 @@ inline void TrackConsumed(Consumed& consumed, const Snapshot& before, const Snap
         if (before[at] != NoItem && after[at] == NoItem) consumed[i] = before[at];
         else if (after[at] != NoItem) consumed[i] = NoItem;
     }
-    for (U32 s = 0; s < SceneCount; ++s) {
-        const U32 at = SceneFlags + s * SceneStride;
-        const U32 old = Load(before, at, 4), now = Load(after, at, 4);
-        consumed.chests[s] = (consumed.chests[s] | (old & ~now)) & ~now;
-    }
+    for (U32 s = 0; s < SceneCount; ++s)
+        for (std::size_t k = 0; k < SceneMerged.size(); ++k) {
+            const U32 at = SceneEntry(s, SceneMerged[k]);
+            const U32 old = Load(before, at, 4), now = Load(after, at, 4);
+            auto& lost = consumed.scene_bits[s][k];
+            lost = (lost | (old & ~now)) & ~now;
+        }
+}
+
+// Bits the partner no longer has either (both reset the cycle) may be merged
+// again later, when the partner earns them anew.
+inline void ForgetConsumed(Consumed& consumed, const Snapshot& remote) {
+    for (U32 s = 0; s < SceneCount; ++s)
+        for (std::size_t k = 0; k < SceneMerged.size(); ++k)
+            consumed.scene_bits[s][k] &= Load(remote, SceneEntry(s, SceneMerged[k]), 4);
 }
 
 // Grows `local` with the partner's progress; returns what changed.
+// `current_scene`: the scene being played, whose table entry the game rewrites
+// from its live flags on exit; it is merged after the player leaves.
 inline std::vector<Change> Merge(Snapshot& local, const Snapshot& remote,
-                                 const Consumed& consumed = NoneConsumed()) {
+                                 const Consumed& consumed = NoneConsumed(),
+                                 std::optional<U32> current_scene = std::nullopt) {
     using Detail::Set;
     std::vector<Change> out;
     for (U32 i = 0; i < 48; ++i) {
@@ -213,7 +236,17 @@ inline std::vector<Change> Merge(Snapshot& local, const Snapshot& remote,
     for (U32 i = 0; i < 4; ++i)
         Set(local, out, DungeonItems + i, 1, local[DungeonItems + i] | (remote[DungeonItems + i] & 7),
             fmt::format("temple {} map/compass/boss key", i));
-    (void)consumed.chests; // scene words: logged only, see SceneFlags
+    for (U32 s = 0; s < SceneCount; ++s) {
+        if (current_scene && *current_scene == s) continue;
+        for (std::size_t k = 0; k < SceneMerged.size(); ++k) {
+            const U32 at = SceneEntry(s, SceneMerged[k]);
+            const U32 mine = Load(local, at, 4);
+            const U32 add = Load(remote, at, 4) & ~mine & ~consumed.scene_bits[s][k];
+            if (add)
+                Set(local, out, at, 4, mine | add,
+                    fmt::format("scene {:02X} {} flags", s, SceneWordNames[SceneMerged[k] / 4]));
+        }
+    }
     return out;
 }
 

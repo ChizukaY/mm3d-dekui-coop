@@ -173,6 +173,7 @@ bool Settings::Load(const QString& path) {
     file_select.title.y=value("file_select_title_y",0.f,-512.f,512.f);
     file_select.title.scale=value("file_select_title_scale",1.f,.01f,3.f);
     disable_tatl_reminders=object.value("disable_tatl_reminders").toBool(false);
+    fast_forward_speed=std::clamp(object.value("fast_forward_speed").toInt(4),2,8);
     disable_bomber_approach=object.value("disable_bomber_approach").toBool(false);
     sword_activate_owls=object.value("sword_activate_owls").toBool(false);
     classic_saving=object.value("classic_saving").toBool(false);
@@ -641,6 +642,7 @@ bool Settings::Save(const QString& path) const {
     object.insert("sword_activate_owls",sword_activate_owls);
     object.insert("disable_bomber_approach",disable_bomber_approach);
     object.insert("disable_tatl_reminders",disable_tatl_reminders);
+    object.insert("fast_forward_speed",fast_forward_speed);
     object.insert("startup_logo_x",startup.logo.x);
     object.insert("startup_logo_y",startup.logo.y);
     object.insert("startup_logo_scale",startup.logo.scale);

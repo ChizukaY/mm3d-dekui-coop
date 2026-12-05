@@ -68,6 +68,7 @@ struct Settings {
     bool mute_music = false;
     bool disable_low_health_beep = false;
     bool disable_tatl_reminders = false;
+    int fast_forward_speed = 4; // 2x..8x while the fast-forward key is held
     bool single_screen_text = true;
     bool stick_click_controls = true; // First launch only; legacy settings retain their controls.
     bool fix_bloom = true;

@@ -10,6 +10,7 @@
 #include <vector>
 #include "mm3d/coop/coop.h"
 #include "mm3d/coop/coop_ui.h"
+#include "common/settings.h"
 #include <QDir>
 #include <QUuid>
 #include <QDateTime>
@@ -122,6 +123,7 @@ void ApplyPresentationSettings(const Settings& settings) {
     Music::muted.store(settings.mute_music);
     Music::disable_low_health_beep.store(settings.disable_low_health_beep);
     TatlReminders::disabled.store(settings.disable_tatl_reminders);
+    PlayerSettings::fast_forward_percent.store(settings.fast_forward_speed*100);
     SingleScreenText::enabled.store(settings.single_screen_text);
     StickControls::Configure(settings.stick_click_controls);
     BloomSampling::enabled.store(settings.fix_bloom);
@@ -661,6 +663,44 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         ImGui::TextUnformatted(coop.c_str());ImGui::End();
     }
     Coop::DrawToasts(float(width),float(height));
+    {
+        // Fast-forward: raise the emulation speed limit while Tab is held or
+        // the F1 toggle is on. Only this thread writes the temporary limit.
+        static bool fast_forward_applied=false;
+        static double fast_forward_logged=0;
+#ifndef __ANDROID__
+        // Test hook: DEKUI_FAST_FORWARD=1 starts with the F1 toggle on.
+        static const bool fast_forward_env=[]{
+            if(qEnvironmentVariable("DEKUI_FAST_FORWARD")==QStringLiteral("1"))PlayerSettings::fast_forward_on.store(true);
+            return true;}();
+        (void)fast_forward_env;
+#endif
+        const bool fast=PlayerSettings::fast_forward_held.load()||PlayerSettings::fast_forward_on.load();
+        if(fast) {
+            ::Settings::temporary_frame_limit=double(PlayerSettings::fast_forward_percent.load());
+            ::Settings::is_temporary_frame_limit=true;
+            if(!fast_forward_applied)LOG_INFO(Frontend,"Fast-forward on: limit {}% (Tab held {}, F1 toggle {})",
+                PlayerSettings::fast_forward_percent.load(),PlayerSettings::fast_forward_held.load(),PlayerSettings::fast_forward_on.load());
+            fast_forward_applied=true;
+            if(now-fast_forward_logged>=2.0) {
+                fast_forward_logged=now;
+                LOG_INFO(Frontend,"Fast-forward: game {:.1f} FPS, presentation {:.1f} FPS",state.timing.guest_fps,state.timing.host_fps);
+            }
+            char label[32];
+            std::snprintf(label,sizeof(label),">> %dx",PlayerSettings::fast_forward_percent.load()/100);
+            const float scale=std::clamp(float(height)/720.f,.8f,3.f);
+            const float font_size=20.f*scale,pad=6.f*scale;
+            const auto size=ImGui::GetFont()->CalcTextSizeA(font_size,FLT_MAX,0,label);
+            const ImVec2 pos{float(width)-size.x-pad*3.f,pad*2.f};
+            auto* draw=ImGui::GetForegroundDrawList();
+            draw->AddRectFilled({pos.x-pad,pos.y-pad},{pos.x+size.x+pad,pos.y+size.y+pad},IM_COL32(0,0,0,150),4.f*scale);
+            draw->AddText(ImGui::GetFont(),font_size,pos,IM_COL32(255,230,120,255),label);
+        } else if(fast_forward_applied) {
+            ::Settings::is_temporary_frame_limit=false;
+            fast_forward_applied=false;
+            LOG_INFO(Frontend,"Fast-forward off");
+        }
+    }
     #if !defined(ENABLE_MM3D_GAME_FOLDER) && !defined(__ANDROID__)
     if (state.settings.indicator&&!PlayerOverlay()) {
         const auto label = std::string("MM3D DEV | #") +
@@ -1078,6 +1118,15 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
             }
             hover_help("Disables regular Tatl reminders on the D-pad. Alarms you set in the notebook still appear.");
+            ImGui::SeparatorText("Fast-forward");
+            if(ImGui::SliderInt("Fast-forward speed",&state.settings.fast_forward_speed,2,8,"%dx",ImGuiSliderFlags_AlwaysClamp)) {
+                PlayerSettings::fast_forward_percent.store(state.settings.fast_forward_speed*100);
+                state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
+            }
+            hover_help("Hold Tab on the keyboard during play to run the game faster: cutscenes, text, travel. Your PC may not reach the highest speeds; audio can crackle.");
+            bool fast=PlayerSettings::fast_forward_on.load();
+            if(ImGui::Checkbox("Fast-forward on (for controllers)",&fast))PlayerSettings::fast_forward_on.store(fast);
+            hover_help("Same as holding Tab, until you turn it off here. Not saved. In co-op only your game speeds up; your partner sees you catch up.");
         };
         const auto difficulty_controls=[&]() {
             int multiplier=state.settings.damage_multiplier;
@@ -1140,6 +1189,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 if(i==0)ImGui::SeparatorText("Health, magic and rupees");
                 if(i==Masks)ImGui::SeparatorText("Inventory and gear");
                 if(i==DungeonKeys)ImGui::SeparatorText("Dungeon inventory");
+                if(i==Owls)ImGui::SeparatorText("Travel");
                 const bool current_dungeon=i==RemoveDungeonMap||i==RemoveDungeonCompass;
                 ImGui::BeginDisabled(current_dungeon&&!dungeon_ready.load());
                 if(ImGui::Button(Labels[i]))Queue(Action(i));
@@ -1271,6 +1321,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
             if(ImGui::BeginTabItem("Restoration")){restoration_controls();ImGui::EndTabItem();}
             if(ImGui::BeginTabItem("QOL")){qol_controls();ImGui::EndTabItem();}
             if(ImGui::BeginTabItem("Co-op")){Coop::DrawSettingsTab();ImGui::EndTabItem();}
+            if(ImGui::BeginTabItem("Cheats")){cheats_controls();ImGui::EndTabItem();}
 #ifndef __ANDROID__
             // Opt-in support tools for packaged builds. Never persist this flag in
             // presentation.json or expose the editor's game-modifying controls.

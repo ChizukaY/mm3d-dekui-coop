@@ -1124,6 +1124,13 @@ bool GApplicationEventFilter::eventFilter(QObject* object, QEvent* event) {
     if (!MM3D::overlay_visible.load()) editing_keys.clear();
     const bool keyboard_event = event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease;
     const bool editor_focused = MM3D::text_input_active.load() && !QApplication::activeModalWidget();
+    // Fast-forward while Tab is held in game (F1 > QOL). Not consumed, so a
+    // Tab binding elsewhere still works; released on focus loss so it never sticks.
+    if (keyboard_event && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Tab &&
+        !static_cast<QKeyEvent*>(event)->isAutoRepeat() && !MM3D::overlay_visible.load())
+        MM3D::PlayerSettings::fast_forward_held.store(event->type() == QEvent::KeyPress);
+    if (event->type() == QEvent::ApplicationDeactivate)
+        MM3D::PlayerSettings::fast_forward_held.store(false);
     if (keyboard_event && (static_cast<QKeyEvent*>(event)->key() == Qt::Key_F1
 #ifndef ENABLE_MM3D_GAME_FOLDER
         || static_cast<QKeyEvent*>(event)->key() == Qt::Key_F2
