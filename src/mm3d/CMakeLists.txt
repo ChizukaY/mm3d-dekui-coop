@@ -17,10 +17,20 @@ target_sources(mm3d_overlay PRIVATE profiles.cpp profiles.h classic_saving.cpp c
 target_sources(mm3d_overlay PRIVATE translation.cpp translation.h)
 target_link_libraries(mm3d_overlay PUBLIC mm3d_imgui PRIVATE citra_common Qt6::Core nihstro-headers)
 
+# Online co-op (coop/): player probe, ENet session and wire protocol.
+add_library(mm3d_coop STATIC coop/coop.cpp coop/coop.h coop/coop_protocol.h coop/coop_probe.h coop/coop_config.h)
+target_include_directories(mm3d_coop PUBLIC "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(mm3d_coop PRIVATE citra_common enet)
+target_link_libraries(mm3d_overlay PRIVATE mm3d_coop)
+
 if (ANDROID)
     # Desktop test executables and window fixtures do not belong in the APK.
     return()
 endif()
+
+add_executable(mm3d_coop_tests coop/coop_tests.cpp)
+target_link_libraries(mm3d_coop_tests PRIVATE mm3d_coop citra_common)
+add_test(NAME mm3d_coop COMMAND mm3d_coop_tests)
 
 add_executable(mm3d_player_settings_tests player_settings_bridge_tests.cpp)
 add_executable(mm3d_translation_tests translation_tests.cpp translation.cpp)

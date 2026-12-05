@@ -81,6 +81,8 @@
 #include "mm3d/classic_owl_draw.h"
 #include "mm3d/classic_file_marker.h"
 #include "mm3d/widescreen.h"
+#include "mm3d/coop/coop.h"
+#include "mm3d/coop/coop_probe.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #endif
@@ -738,6 +740,8 @@ public:
             if(swi==MM3D::StickControls::PadSVC) {
                 stick_controls_hook.Pad(guest,r);
                 MM3D::SimpleCheats::MoonJump(guest);
+                // Co-op M1: read-only player observation, once per game update.
+                MM3D::Coop::OnGameUpdate(MM3D::Coop::Probe(guest));
             }
             else stick_controls_hook.Map(guest,r);
             return;

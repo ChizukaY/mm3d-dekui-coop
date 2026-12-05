@@ -230,6 +230,7 @@ endif()
 
 if (ENABLE_MM3D_PRESENTATION)
     add_subdirectory(mm3d)
+    target_link_libraries(citra_core PRIVATE mm3d_coop)
     target_link_libraries(video_core PRIVATE mm3d_overlay)
     if (TARGET citra_qt)
         target_link_libraries(citra_qt PRIVATE mm3d_overlay)

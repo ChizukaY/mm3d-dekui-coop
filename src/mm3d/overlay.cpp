@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#include "mm3d/coop/coop.h"
 #include <QDir>
 #include <QUuid>
 #include <QDateTime>
@@ -649,6 +650,14 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         ImGui::SetNextWindowBgAlpha(.6f);
         ImGui::Begin("Performance",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoInputs);
         ImGui::Text("%.1f FPS",state.timing.guest_fps);ImGui::End();
+    }
+    if(const auto coop=Coop::OverlayText();!coop.empty()) {
+        // Co-op M2 debug readout: bottom-left, never takes input.
+        ImGui::SetNextWindowPos({8.f,float(height)-8.f},ImGuiCond_Always,{0.f,1.f});
+        ImGui::SetNextWindowBgAlpha(.55f);
+        ImGui::Begin("Co-op",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|
+            ImGuiWindowFlags_NoInputs|ImGuiWindowFlags_NoFocusOnAppearing|ImGuiWindowFlags_NoNav);
+        ImGui::TextUnformatted(coop.c_str());ImGui::End();
     }
     #if !defined(ENABLE_MM3D_GAME_FOLDER) && !defined(__ANDROID__)
     if (state.settings.indicator&&!PlayerOverlay()) {
