@@ -287,6 +287,32 @@ static void ProgressMerge() {
     Require(ranges.size() == 2 && ranges[0] == std::pair<U32, U32>{0x1000, 0x1003}, "nearby bytes grouped");
     Require(P::DescribeDifferences(a, c).find("2 differing") == 0, "description");
 
+    // Chest flags per scene (SaveData+0x264 + scene*0x20): OR, unless locally reset.
+    {
+        P::Snapshot x{}, y{};
+        for (U32 i = 0; i < 55; ++i) x[P::Items + i] = y[P::Items + i] = P::NoItem;
+        Require(P::SceneFlags + 0x1a * P::SceneStride == 0x5a4, "chest seen in play maps to scene 0x1a");
+        x[0x5a4] = 0x01; y[0x5a4] = 0x03; y[0x1044] = 0x10; y[0x1048] = 0xff; // +4 is not merged
+        auto z = x;
+        const auto chest = P::Merge(z, y);
+        Require(z[0x5a4] == 0x03 && z[0x1044] == 0x10 && z[0x1048] == 0, "chest words OR-merged only");
+        Require(chest.size() == 2 && chest[0].field == "scene 0x1a opened chests", "chest change named");
+        auto reset = P::NoneConsumed();
+        auto after_song = z;
+        after_song[0x5a4] = 0x01; // Song of Time closed the chest again
+        P::TrackConsumed(reset, z, after_song);
+        auto w = after_song;
+        P::Merge(w, y, reset);
+        Require(w[0x5a4] == 0x01, "reset chest not reopened by partner");
+        after_song[0x5a4] = 0x03;  // opened again locally
+        P::TrackConsumed(reset, w, after_song);
+        Require(reset.chests[0x1a] == 0, "tombstone cleared when reopened");
+        auto noisy = x;
+        noisy[0x124] ^= 1; noisy[0x140] ^= 1; noisy[0x1a84] ^= 1;
+        Require(P::Differences(x, noisy).empty(), "frame counters ignored");
+        Require(P::DescribeDifferences(x, y).find("[scene 0x1a +0x00]") != std::string::npos, "scene annotated");
+    }
+
     // Wire format and guest write-back.
     const auto wire = SerializePayload(PacketType::Progress, P::Bytes(b));
     Require(PeekType(wire) == PacketType::Progress, "progress packet type");

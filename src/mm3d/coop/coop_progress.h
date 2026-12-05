@@ -40,6 +40,12 @@ inline constexpr U32 HealthMax = 0x136, HealthNow = 0x138, MagicNow = 0x13b, Rup
                      Masks = 0x190, Bottles = 0x1a8, ItemCounts = 0x1af, Upgrades = 0x1f0,
                      Quest = 0x1f4, DungeonItems = 0x1f8, SmallKeys = 0x202;
 inline constexpr std::uint8_t NoItem = 0xff, EmptyBottle = 0x12;
+// Per-scene flag table: 0x20 bytes per scene id, starting at SaveData+0x264.
+// Found in play: opening a chest in scene 0x1A set bit 0x02 at SaveData+0x5A4
+// (= 0x264 + 0x1A * 0x20); all other differences seen between two players in
+// Clock Town / Termina fell on the same field of scenes 0x61, 0x65, 0x6C, 0x6F.
+// Only that first word (chest flags) is merged; the rest is logged.
+inline constexpr U32 SceneFlags = 0x264, SceneStride = 0x20, SceneCount = 120;
 // Remains, songs (no Saria/Sun), notebook, lullaby intro. Heart pieces handled apart.
 inline constexpr U32 QuestBits = 0x0105f7cf, HeartPieceShift = 28;
 
@@ -72,6 +78,9 @@ struct Change {
 // Volatile bytes that change during normal play and are never shared.
 inline bool Volatile(U32 offset) {
     return offset < 0x40 ||                                   // mask, time, day, form, ...
+           (offset >= 0x124 && offset < 0x12d) ||             // counters ticking every frame
+           (offset >= 0x140 && offset < 0x142) ||
+           (offset >= 0x1a84 && offset < 0x1a86) ||
            (offset >= HealthNow && offset < HealthNow + 2) ||
            (offset >= MagicNow && offset < RazorHp + 2) ||    // magic, rupees, razor hp
            (offset >= Bottles && offset < Upgrades);          // bottle contents, ammo, ...
@@ -95,6 +104,9 @@ inline std::string DescribeDifferences(const Snapshot& local, const Snapshot& re
     for (std::size_t i = 0; i < ranges.size() && i < limit; ++i) {
         const auto [begin, end] = ranges[i];
         text += fmt::format(" | {:#06x}+{} @{:08X}", begin, end - begin, SaveBase + begin);
+        if (begin >= SceneFlags && begin < SceneFlags + SceneCount * SceneStride)
+            text += fmt::format(" [scene {:#04x} +{:#04x}]", (begin - SceneFlags) / SceneStride,
+                                (begin - SceneFlags) % SceneStride);
         if (end - begin <= 4)
             text += fmt::format(" {:0{}X}>{:0{}X}", Load(local, begin, end - begin), (end - begin) * 2,
                                 Load(remote, begin, end - begin), (end - begin) * 2);
@@ -119,8 +131,15 @@ inline U32 MaxBits(U32 a, U32 b, unsigned shift, unsigned width) {
 
 // Item/mask values this player used up (e.g. a letter handed over): never
 // refilled from the partner while the partner still holds that same value.
-using Consumed = std::array<std::uint8_t, 48>;
-inline Consumed NoneConsumed() { Consumed c; c.fill(NoItem); return c; }
+// Chest bits this player lost (e.g. the Song of Time resets chests) are not
+// put back from the partner either.
+struct Consumed {
+    std::array<std::uint8_t, 48> items{};
+    std::array<U32, SceneCount> chests{};
+    std::uint8_t& operator[](std::size_t i) { return items[i]; }
+    std::uint8_t operator[](std::size_t i) const { return items[i]; }
+};
+inline Consumed NoneConsumed() { Consumed c; c.items.fill(NoItem); return c; }
 
 // Updates `consumed` from two successive local snapshots.
 inline void TrackConsumed(Consumed& consumed, const Snapshot& before, const Snapshot& after) {
@@ -128,6 +147,11 @@ inline void TrackConsumed(Consumed& consumed, const Snapshot& before, const Snap
         const U32 at = Items + i; // items then masks are contiguous
         if (before[at] != NoItem && after[at] == NoItem) consumed[i] = before[at];
         else if (after[at] != NoItem) consumed[i] = NoItem;
+    }
+    for (U32 s = 0; s < SceneCount; ++s) {
+        const U32 at = SceneFlags + s * SceneStride;
+        const U32 old = Load(before, at, 4), now = Load(after, at, 4);
+        consumed.chests[s] = (consumed.chests[s] | (old & ~now)) & ~now;
     }
 }
 
@@ -182,6 +206,11 @@ inline std::vector<Change> Merge(Snapshot& local, const Snapshot& remote,
     for (U32 i = 0; i < 4; ++i)
         Set(local, out, DungeonItems + i, 1, local[DungeonItems + i] | (remote[DungeonItems + i] & 7),
             fmt::format("temple {} map/compass/boss key", i));
+    for (U32 s = 0; s < SceneCount; ++s) {
+        const U32 at = SceneFlags + s * SceneStride;
+        Set(local, out, at, 4, Load(local, at, 4) | (Load(remote, at, 4) & ~consumed.chests[s]),
+            fmt::format("scene {:#04x} opened chests", s));
+    }
     return out;
 }
 
