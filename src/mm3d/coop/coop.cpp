@@ -57,6 +57,19 @@ public:
         return remote_valid ? std::optional<PlayerState>(remote) : std::nullopt;
     }
 
+    // Remote state for the puppet: only while connected and recently updated.
+    std::optional<PlayerState> FreshRemote() {
+        if (!active || !config.puppet) return {};
+        std::scoped_lock lock{mutex};
+        if (!remote_valid || Clock::now() - remote_time > std::chrono::seconds(2)) return {};
+        return remote;
+    }
+
+    void SetPuppet(std::uint32_t actor, unsigned spawns, unsigned failures) {
+        std::scoped_lock lock{mutex};
+        puppet_actor = actor; puppet_spawns = spawns; puppet_failures = failures;
+    }
+
     void Update(const PlayerState& state) {
         if (!loaded) {
             trace = TraceEnabled();
@@ -90,6 +103,10 @@ public:
                             dz = local.pos[2] - remote.pos[2];
                 text += fmt::format("\nSame scene, distance {:.0f}", std::sqrt(dx * dx + dy * dy + dz * dz));
             }
+        }
+        if (puppet_actor || puppet_spawns || puppet_failures) {
+            text += puppet_actor ? fmt::format("\nPuppet: actor {:08X}", puppet_actor) : std::string("\nPuppet: none");
+            text += fmt::format(" (spawned {}, failed {})", puppet_spawns, puppet_failures);
         }
         return text;
     }
@@ -264,6 +281,8 @@ private:
     std::string status = "starting", remote_name;
     PlayerState local{}, remote{};
     bool local_valid = false, remote_valid = false;
+    std::uint32_t puppet_actor = 0;
+    unsigned puppet_spawns = 0, puppet_failures = 0;
     Clock::time_point remote_time{};
     std::atomic<bool> running{false}, active{false};
     std::thread thread;
@@ -277,6 +296,14 @@ Session& Instance() {
 
 void OnGameUpdate(const PlayerState& local) {
     Instance().Update(local);
+}
+
+std::optional<PlayerState> RemoteForPuppet() {
+    return Instance().FreshRemote();
+}
+
+void ReportPuppet(std::uint32_t actor, unsigned spawns, unsigned failures) {
+    Instance().SetPuppet(actor, spawns, failures);
 }
 
 std::string OverlayText() {

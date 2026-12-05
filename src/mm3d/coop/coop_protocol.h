@@ -28,13 +28,13 @@ struct PlayerState {
     std::uint16_t health = 0;     // quarter hearts (16 per heart)
     std::array<float, 3> pos{};
     std::array<std::int16_t, 3> rot{};
-    std::uint16_t reserved = 0;   // future: animation id
+    std::uint16_t facing = 0;     // shape yaw (Actor+0xC2): the way the model faces
 
     bool operator==(const PlayerState&) const = default;
 };
 
 inline constexpr std::uint32_t Magic = 0x504f4f43; // "COOP"
-inline constexpr std::uint8_t Version = 1;
+inline constexpr std::uint8_t Version = 2;
 enum class PacketType : std::uint8_t { Hello = 1, State = 2 };
 inline constexpr std::size_t StateSize = 4 + 1 + 1 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 12 + 6 + 2;
 inline constexpr std::size_t MaxName = 32;
@@ -72,7 +72,7 @@ inline std::string SerializeState(const PlayerState& s) {
     w.U8(s.paused); w.U8(s.day); w.U8(s.night); w.U16(s.time); w.U16(s.health);
     for (float v : s.pos) w.F32(v);
     for (auto v : s.rot) w.U16(static_cast<std::uint16_t>(v));
-    w.U16(s.reserved);
+    w.U16(s.facing);
     return std::move(w.bytes);
 }
 
@@ -85,7 +85,7 @@ inline std::optional<PlayerState> DeserializeState(std::string_view bytes) {
     s.paused = r.U8(); s.day = r.U8(); s.night = r.U8(); s.time = r.U16(); s.health = r.U16();
     for (float& v : s.pos) v = r.F32();
     for (auto& v : s.rot) v = static_cast<std::int16_t>(r.U16());
-    s.reserved = r.U16();
+    s.facing = r.U16();
     if (!r.ok || r.at != bytes.size()) return {};
     return s;
 }

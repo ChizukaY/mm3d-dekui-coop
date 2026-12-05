@@ -83,6 +83,7 @@
 #include "mm3d/widescreen.h"
 #include "mm3d/coop/coop.h"
 #include "mm3d/coop/coop_probe.h"
+#include "mm3d/coop/coop_puppet.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #endif
@@ -203,6 +204,14 @@ public:
     MM3D::NativeStartup::LoadingIconHook loading_icon_hook;
     MM3D::ItemPreview::Hook item_preview_hook;
     MM3D::StickControls::Hook stick_controls_hook;
+    MM3D::Coop::Puppet coop_puppet;
+    struct CoopGuestCall {
+        bool active=false;
+        MM3D::Coop::SpawnRequest request;
+        std::array<u32,16> regs{};
+        std::array<u32,64> ext{};
+        u32 cpsr=0,fpscr=0,sp=0;
+    } coop_call;
     MM3D::ClassicSaving::Hook classic_save_hook;
     MM3D::DeathPenalties::RespawnSound death_respawn_sound;
     MM3D::ClassicSaving::OwlDraw classic_owl_draw;
@@ -738,10 +747,43 @@ public:
                 void Write(u32 at,u32 value){memory.Write32(at,value);}} guest{memory};
             auto& r=parent.jit->Regs();
             if(swi==MM3D::StickControls::PadSVC) {
+                // Co-op M3: SpawnActor returns here (LR = PadPC). Hand back its
+                // result, restore the interrupted pad update and run it normally.
+                // A stale call (save state loaded mid-call) has a different stack.
+                if(coop_call.active&&r[13]!=coop_call.sp)coop_call.active=false;
+                if(coop_call.active) {
+                    const u32 result=r[0];
+                    r=coop_call.regs;parent.jit->ExtRegs()=coop_call.ext;
+                    parent.jit->SetCpsr(coop_call.cpsr);parent.jit->SetFpscr(coop_call.fpscr);
+                    coop_call.active=false;
+                    coop_puppet.Spawned(guest,coop_call.request,result);
+                    LOG_INFO(Core_ARM11,"Co-op puppet: SpawnActor(0x{:X}, param {}) returned {:08X}",
+                             coop_call.request.id,coop_call.request.param,result);
+                } else {
+                    // Co-op M1: read-only player observation, once per game update.
+                    const auto local=MM3D::Coop::Probe(guest);
+                    MM3D::Coop::OnGameUpdate(local);
+                    if(auto spawn=coop_puppet.Update(guest,local,MM3D::Coop::RemoteForPuppet())) {
+                        // Call the game's SpawnActor from this game-thread point:
+                        // save every register, set up AAPCS (hard-float) arguments,
+                        // return to PadPC so this handler resumes the pad update.
+                        coop_call.active=true;coop_call.request=*spawn;
+                        coop_call.regs=r;coop_call.ext=parent.jit->ExtRegs();
+                        coop_call.cpsr=parent.jit->Cpsr();coop_call.fpscr=parent.jit->Fpscr();
+                        const u32 sp=(r[13]-16)&~7u;
+                        memory.Write32(sp,u32(u16(spawn->ry)));memory.Write32(sp+4,u32(u16(spawn->rz)));
+                        memory.Write32(sp+8,spawn->param);memory.Write32(sp+12,0);
+                        r[0]=spawn->lists;r[1]=spawn->game;r[2]=spawn->id;r[3]=u32(u16(spawn->rx));
+                        r[13]=sp;coop_call.sp=sp;
+                        for(unsigned i=0;i<3;++i)parent.jit->ExtRegs()[i]=std::bit_cast<u32>(spawn->pos[i]);
+                        r[14]=MM3D::StickControls::PadPC;r[15]=MM3D::Coop::SpawnActorPC;
+                        parent.jit->SetCpsr(parent.jit->Cpsr()&~0x20u); // ARM state
+                        return;
+                    }
+                    MM3D::Coop::ReportPuppet(coop_puppet.Actor(),coop_puppet.Spawns(),coop_puppet.Failures());
+                }
                 stick_controls_hook.Pad(guest,r);
                 MM3D::SimpleCheats::MoonJump(guest);
-                // Co-op M1: read-only player observation, once per game update.
-                MM3D::Coop::OnGameUpdate(MM3D::Coop::Probe(guest));
             }
             else stick_controls_hook.Map(guest,r);
             return;

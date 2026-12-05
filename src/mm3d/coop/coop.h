@@ -8,6 +8,9 @@ namespace MM3D::Coop {
 // Emulator thread, once per game update (Restoration's pad-update hook).
 // Loads user/config/coop.ini on first call and starts networking if enabled.
 void OnGameUpdate(const PlayerState& local);
+// Emulator thread: partner state while connected and fresh (for the puppet).
+std::optional<PlayerState> RemoteForPuppet();
+void ReportPuppet(std::uint32_t actor, unsigned spawns, unsigned failures);
 // Presentation thread: debug lines for the overlay; empty when co-op is off.
 std::string OverlayText();
 // Formats "Day 1 06:00" from the guest clock.

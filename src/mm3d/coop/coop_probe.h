@@ -10,7 +10,7 @@
 //   GlobalContext+0xAAC   pause flags (u16; bit0 calc, bit1 draw)
 //   GlobalContext+0x20DC  ActorLists.lists[Player].first  -> Player actor
 //   Actor+0x00 (u16 id, u8 type, u8 room)   player is id 0, type 2
-//   Actor+0x24 Vec3 pos (float x3), Actor+0x30 Vec3s rot (s16 x3)
+//   Actor+0x24 Vec3 pos (float x3), Actor+0x30 Vec3s rot (s16 x3), Actor+0xC2 shape yaw
 //   Player+0x1FF (u8)     active form
 //   CommonData 0x7751D8: +0x0C night, +0x14 day, +0x20 time (u16), +0x26 save form,
 //                        +0x13C current health (0x775314)
@@ -25,7 +25,7 @@ using U32 = std::uint32_t;
 inline constexpr U32 StateOwner = 0x72f5c0, CurrentState = 0x16c, StateType = 0x13c;
 inline constexpr U32 PlayStateType = 0x0402;
 inline constexpr U32 SceneOffset = 0x148, PauseOffset = 0xaac, PlayerOffset = 0x20dc;
-inline constexpr U32 ActorPos = 0x24, ActorRot = 0x30, PlayerForm = 0x1ff;
+inline constexpr U32 ActorPos = 0x24, ActorRot = 0x30, ActorFacing = 0xc2, PlayerForm = 0x1ff;
 inline constexpr U32 Common = 0x7751d8;
 inline constexpr U32 Night = Common + 0x0c, Day = Common + 0x14, Time = Common + 0x20;
 inline constexpr U32 SaveForm = Common + 0x26, Health = 0x775314;
@@ -81,6 +81,7 @@ template <class M> PlayerState Probe(M& m) {
         s.rot[i] = static_cast<std::int16_t>(Get(m, *player + ActorRot + i * 2, 2).value_or(0));
     }
     s.room = static_cast<std::uint8_t>(Get(m, *player + 3, 1).value_or(0xff));
+    s.facing = static_cast<std::uint16_t>(Get(m, *player + ActorFacing, 2).value_or(0));
     s.form = static_cast<std::uint8_t>(Get(m, *player + PlayerForm, 1).value_or(s.form));
     s.in_game = 1;
     return s;
