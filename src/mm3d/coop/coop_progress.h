@@ -40,11 +40,11 @@ inline constexpr U32 HealthMax = 0x136, HealthNow = 0x138, MagicNow = 0x13b, Rup
                      Masks = 0x190, Bottles = 0x1a8, ItemCounts = 0x1af, Upgrades = 0x1f0,
                      Quest = 0x1f4, DungeonItems = 0x1f8, SmallKeys = 0x202;
 inline constexpr std::uint8_t NoItem = 0xff, EmptyBottle = 0x12;
-// Per-scene flag table: 0x20 bytes per scene id, starting at SaveData+0x264.
-// Found in play: opening a chest in scene 0x1A set bit 0x02 at SaveData+0x5A4
-// (= 0x264 + 0x1A * 0x20); all other differences seen between two players in
-// Clock Town / Termina fell on the same field of scenes 0x61, 0x65, 0x6C, 0x6F.
-// Only that first word (chest flags) is merged; the rest is logged.
+// Per-scene flag table: 0x20 bytes (8 words) per scene id, at SaveData+0x264.
+// In play, words +0x00 and +0x04 of exactly the scenes a player visited
+// differ from the partner, so +0x00 is not (only) opened chests as first
+// assumed: it behaves like visited-room bits. Nothing in the table is merged
+// until each word is identified; differences are logged word by word.
 inline constexpr U32 SceneFlags = 0x264, SceneStride = 0x20, SceneCount = 120;
 // Remains, songs (no Saria/Sun), notebook, lullaby intro. Heart pieces handled apart.
 inline constexpr U32 QuestBits = 0x0105f7cf, HeartPieceShift = 28;
@@ -101,12 +101,19 @@ inline std::string DescribeDifferences(const Snapshot& local, const Snapshot& re
                                        std::size_t limit = 24) {
     const auto ranges = Differences(local, remote);
     std::string text = fmt::format("{} differing range(s)", ranges.size());
+    // Scene table: every differing word, as local>remote.
+    std::string scenes;
+    for (U32 s = 0; s < SceneCount; ++s)
+        for (U32 w = 0; w < SceneStride; w += 4) {
+            const U32 at = SceneFlags + s * SceneStride + w;
+            const U32 l = Load(local, at, 4), r = Load(remote, at, 4);
+            if (l != r) scenes += fmt::format(" s{:02X}+{:02X}:{:X}>{:X}", s, w, l, r);
+        }
+    if (!scenes.empty()) text += " | scene words" + scenes;
     for (std::size_t i = 0; i < ranges.size() && i < limit; ++i) {
         const auto [begin, end] = ranges[i];
+        if (begin >= SceneFlags && end <= SceneFlags + SceneCount * SceneStride) continue;
         text += fmt::format(" | {:#06x}+{} @{:08X}", begin, end - begin, SaveBase + begin);
-        if (begin >= SceneFlags && begin < SceneFlags + SceneCount * SceneStride)
-            text += fmt::format(" [scene {:#04x} +{:#04x}]", (begin - SceneFlags) / SceneStride,
-                                (begin - SceneFlags) % SceneStride);
         if (end - begin <= 4)
             text += fmt::format(" {:0{}X}>{:0{}X}", Load(local, begin, end - begin), (end - begin) * 2,
                                 Load(remote, begin, end - begin), (end - begin) * 2);
@@ -206,11 +213,7 @@ inline std::vector<Change> Merge(Snapshot& local, const Snapshot& remote,
     for (U32 i = 0; i < 4; ++i)
         Set(local, out, DungeonItems + i, 1, local[DungeonItems + i] | (remote[DungeonItems + i] & 7),
             fmt::format("temple {} map/compass/boss key", i));
-    for (U32 s = 0; s < SceneCount; ++s) {
-        const U32 at = SceneFlags + s * SceneStride;
-        Set(local, out, at, 4, Load(local, at, 4) | (Load(remote, at, 4) & ~consumed.chests[s]),
-            fmt::format("scene {:#04x} opened chests", s));
-    }
+    (void)consumed.chests; // scene words: logged only, see SceneFlags
     return out;
 }
 
