@@ -1,6 +1,7 @@
 // Copyright 2026 Dekui co-op contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "mm3d/coop/coop.h"
+#include "mm3d/coop/coop_pose.h"
 
 #include <enet/enet.h>
 #ifdef _WIN32
@@ -24,12 +25,17 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <fmt/format.h>
 
 #include "common/file_util.h"
+#include "common/settings.h"
 #include "common/logging/log.h"
 #include "mm3d/coop/coop_config.h"
 #include "mm3d/coop/coop_progress.h"
+#include "mm3d/local_player2.h"
+#include "mm3d/coop/coop_team.h"
+#include "mm3d/coop/coop_lockstep.h"
 
 namespace MM3D::Coop {
 namespace {
@@ -48,6 +54,82 @@ std::filesystem::path PathOf(const std::string& utf8) {
     return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
 }
 
+// The game's SD save archive root as Azahar builds it (USA title only).
+constexpr std::string_view SaveArchiveSuffix = "/title/00040000/00125500/data/00000001/";
+std::mutex save_root_mutex;
+std::string seen_save_root; // last real root the emulator opened
+
+std::string DefaultSaveRoot() {
+    {
+        std::scoped_lock lock{save_root_mutex};
+        if (!seen_save_root.empty()) return seen_save_root;
+    }
+    return FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir) +
+           "Nintendo 3DS/00000000000000000000000000000000/00000000000000000000000000000000"
+           "/title/00040000/00125500/data/00000001/";
+}
+
+std::string DefaultCoopSaveRoot() {
+    return FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "coop/host-save/00000001/";
+}
+
+// Every regular file under root, with '/' separated relative paths.
+std::vector<SaveFile> ReadSaveFiles(const std::string& root) {
+    namespace fs = std::filesystem;
+    std::vector<SaveFile> files;
+    std::error_code ec;
+    const auto base = PathOf(root);
+    if (!fs::is_directory(base, ec)) return files;
+    for (auto it = fs::recursive_directory_iterator(base, ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const auto rel = fs::relative(it->path(), base, ec).generic_u8string();
+        SaveFile f{std::string(rel.begin(), rel.end()), {}};
+        std::ifstream in(it->path(), std::ios::binary);
+        std::ostringstream data;
+        data << in.rdbuf();
+        f.data = data.str();
+        if (SafeSavePath(f.path) && files.size() < MaxSaveFiles) files.push_back(std::move(f));
+    }
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
+    return files;
+}
+
+// Replaces root's contents with files; false if anything failed.
+bool WriteSaveFiles(const std::string& root, const std::vector<SaveFile>& files) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto base = PathOf(root);
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    if (ec) return false;
+    for (const auto& f : files) {
+        if (!SafeSavePath(f.path)) return false;
+        const auto path = base / PathOf(f.path);
+        fs::create_directories(path.parent_path(), ec);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(f.data.data(), std::streamsize(f.data.size()));
+        if (!out) return false;
+    }
+    return true;
+}
+
+// Sizes and write times of the save files, to notice the game saving.
+std::string SaveStamp(const std::string& root) {
+    namespace fs = std::filesystem;
+    std::string stamp;
+    std::error_code ec;
+    const auto base = PathOf(root);
+    if (!fs::is_directory(base, ec)) return stamp;
+    for (auto it = fs::recursive_directory_iterator(base, ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const auto size = it->file_size(ec);
+        const auto time = it->last_write_time(ec).time_since_epoch().count();
+        stamp += fmt::format("{}:{}:{};", it->path().generic_string(), size, time);
+    }
+    return stamp;
+}
 std::string ConfigPath() {
     return FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "coop.ini";
 }
@@ -77,7 +159,11 @@ std::chrono::seconds Backoff(unsigned attempt) {
 class Session {
 public:
     explicit Session(bool persist) : persist(persist) {}
-    ~Session() { StopThread(); }
+    ~Session() {
+        StopThread();
+        std::error_code ec;
+        if (!persist && coop_root_override.empty()) std::filesystem::remove_all(PathOf(TestRoot("coop")), ec);
+    }
 
     // Tests and first use: take a configuration without saving it.
     void Begin(const Config& c) {
@@ -102,7 +188,7 @@ public:
             old = config;
         }
         const bool network = restart || c.mode != old.mode || c.host != old.host ||
-                             c.port != old.port || c.name != old.name;
+                             c.port != old.port || c.name != old.name || c.lockstep != old.lockstep;
         if (persist && !(c == old)) {
             const bool saved = SaveConfig(c);
             LOG_INFO(Core_ARM11, "Co-op: settings {} to {}", saved ? "saved" : "NOT saved", ConfigPath());
@@ -127,6 +213,10 @@ public:
         while (!toasts.empty() && now - toasts.front().first > ToastLife) toasts.pop_front();
         std::vector<std::string> out;
         for (const auto& t : toasts) out.push_back(t.second);
+        if (active && !notice.empty())
+            out.insert(out.begin(), notice);
+        else if (active && OwnSaveWhileJoining() && in_game)
+            out.insert(out.begin(), "Co-op: return to the title screen to play on the host's save");
         return out;
     }
 
@@ -137,13 +227,24 @@ public:
 
     // Remote state for the puppet: only while connected and recently updated.
     std::optional<PlayerState> FreshRemote() {
-        if (!active || !puppet) return {};
+        if (!active || !puppet || OwnSaveWhileJoining()) return {};
+        if (animated && CoopClone::Showing()) return {}; // the animated Link stands in
         std::scoped_lock lock{mutex};
         if (!remote_valid || Clock::now() - remote_time > 2s) return {};
         return remote;
     }
 
-    bool SyncProgress() const { return active && sync_progress; }
+    // The host decides progress sharing for both players; until the host's
+    // choice is known (or when hosting) the local setting applies.
+    bool SyncProgress() const {
+        if (!active || OwnSaveWhileJoining()) return false;
+        const int host = host_sync.load();
+        return host >= 0 ? host == 1 : sync_progress.load();
+    }
+    std::optional<bool> HostSync() const {
+        const int host = host_sync.load();
+        return host >= 0 ? std::optional<bool>(host == 1) : std::nullopt;
+    }
     bool IsActive() const { return active; }
     bool ShowStatus() const { return show_status; }
 
@@ -172,6 +273,11 @@ public:
 
     void Update(const PlayerState& state) {
         EnsureLoaded();
+        in_game = state.in_game != 0;
+        // A scene change also drops the player actor for a moment: only a
+        // lasting absence (title screen, file menu) installs a waiting save.
+        if (in_game) last_in_game = Clock::now().time_since_epoch().count();
+        else if (AtTitle()) FollowSaveMode();
         PlayerState local = state;
         local.sequence = ++sequence;
         {
@@ -181,6 +287,23 @@ public:
         }
         if (trace) Trace(local);
         if (sync_time) CheckClock(local);
+        if (active && Clock::now() - clone_logged > 10s) {
+            clone_logged = Clock::now();
+            bool pose = false;
+            unsigned bones = 0, form = 0xff;
+            {
+                std::scoped_lock lock{mutex};
+                pose = remote_pose && Clock::now() - remote_pose_time < 1s;
+                if (pose) bones = static_cast<unsigned>(remote_pose->bones.size()), form = remote_pose->form;
+            }
+            const unsigned draws = CoopClone::draws.exchange(0);
+            const unsigned between = CoopClone::midpoint_draws.exchange(0);
+            if (draws || between || pose)
+                LOG_INFO(Core_ARM11,
+                         "Co-op partner display: partner pose {} (form {}, {} bones; mine form {}), animated Link "
+                         "draws in 10 s: {} (+{} on 60 FPS in-between frames)",
+                         pose ? "received" : "missing", form, bones, local.form, draws, between);
+        }
     }
 
     std::string Text() {
@@ -199,8 +322,9 @@ public:
                 text += fmt::format("\nSame scene, distance {:.0f}", std::sqrt(dx * dx + dy * dy + dz * dz));
             }
         }
+        if (const auto lockstep = Lockstep::Network().Status(); !lockstep.empty()) text += "\n" + lockstep;
         if (!progress_status.empty())
-            text += fmt::format("\nProgress ({}): {}", config.sync_progress ? "sync on" : "compare only",
+            text += fmt::format("\nProgress ({}): {}", SyncProgress() ? "sync on" : "compare only",
                                 progress_status);
         if (config.sync_time && clock_drift)
             text += fmt::format("\nClock vs host: {:+} min (log only)", *clock_drift);
@@ -229,10 +353,47 @@ private:
     }
 
     void SetFlags(const Config& c) {
-        puppet = c.puppet;
-        sync_progress = c.sync_progress;
+        // Lockstep: one game on both PCs. Nothing from the network may change it but the
+        // pads, so the features that write the partner's state into the game are off.
+        const bool lockstep = c.lockstep && c.mode != Mode::Off;
+        Lockstep::Network().Want(lockstep);
+        Lockstep::own_view = lockstep && c.lockstep_own_view;
+        puppet = c.puppet && !lockstep;
+        animated = c.animated_partner && !lockstep;
+        follow = c.follow_partner && !lockstep;
+        enemies = c.sync_enemies && !lockstep;
+        LocalPlayer2::enabled = c.local_player2 || lockstep;
+        LocalPlayer2::own_wallet = c.local_player2_wallet;
+        team_hearts = c.local_player2_hearts;
+        team_enemies = c.local_player2_enemies;
+        team_arrow = c.offscreen_arrow;
+        team_camera = c.local_player2_camera;
+        if (LocalPlayer2::WalletPath().empty()) {
+            const auto dir = FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "coop/";
+            std::error_code ec;
+            std::filesystem::create_directories(PathOf(dir), ec);
+            LocalPlayer2::SetWalletPath(dir + "p2_wallet.txt");
+        }
+        sync_progress = c.sync_progress && !lockstep;
         show_status = c.show_status;
-        sync_time = c.sync_time;
+        sync_time = c.sync_time && !lockstep;
+        // Lockstep: file operations finish in emulated time, not when the PC's disk answers.
+        static std::optional<bool> async_fs;
+        if (lockstep && !async_fs) {
+            async_fs = Settings::values.async_fs_operations.GetValue();
+            Settings::values.async_fs_operations.SetValue(false);
+        } else if (!lockstep && async_fs) {
+            Settings::values.async_fs_operations.SetValue(*async_fs);
+            async_fs.reset();
+        }
+        if (lockstep) {
+            // Player 2's wallet starts as a copy of player 1's on both PCs (no file kept).
+            const auto dir = FileUtil::GetUserPath(FileUtil::UserPath::UserDir) + "coop/";
+            const auto path = dir + "p2_wallet_lockstep.txt";
+            std::error_code ec;
+            std::filesystem::remove(PathOf(path), ec);
+            LocalPlayer2::SetWalletPath(path);
+        }
     }
 
     // control_mutex held. Tears the network thread down and starts a new one.
@@ -244,8 +405,11 @@ private:
             SetFlags(c);
             remote_valid = false;
             remote_progress_new = false;
+            outgoing_events.clear();
+            incoming_events.clear();
             remote_name.clear();
             clock_drift.reset();
+            host_sync = -1;
             status = {};
             status.state = c.mode == Mode::Off ? State::Off : c.mode == Mode::Host ? State::Waiting : State::Connecting;
             status.text = c.mode == Mode::Off ? "Off" : "Starting";
@@ -253,6 +417,8 @@ private:
             progress_pending = outgoing_progress.has_value();
         }
         active = c.mode != Mode::Off;
+        joining = c.mode == Mode::Client;
+        if (AtTitle()) FollowSaveMode();
         if (c.mode == Mode::Off) {
             if (was_on) Toast("Co-op disconnected");
             LOG_INFO(Core_ARM11, "Co-op: off");
@@ -334,7 +500,7 @@ private:
             if (enet_peer_send(peer, channel, packet) < 0) enet_packet_destroy(packet);
     }
 
-    enum class Received { Nothing, Hello, Mismatch };
+    enum class Received { Nothing, Hello, Mismatch, SaveFiles, DamagedSave, SaveRequest };
 
     Received Receive(const ENetPacket& packet, std::uint8_t& their_version) {
         const std::string_view bytes(reinterpret_cast<const char*>(packet.data), packet.dataLength);
@@ -345,10 +511,35 @@ private:
         const auto type = PeekType(bytes);
         if (!type) return Received::Nothing;
         if (*type == PacketType::Hello) {
-            if (auto name = DeserializeHello(bytes)) {
+            if (auto hello = DeserializeHello(bytes)) {
                 std::scoped_lock lock{mutex};
-                remote_name = name->empty() ? "Partner" : *name;
+                remote_name = hello->name.empty() ? "Partner" : hello->name;
+                remote_flags = hello->flags;
                 return Received::Hello;
+            }
+        } else if (*type == PacketType::SaveFiles) {
+            auto files = DeserializeSaveFiles(bytes);
+            if (!files) return Received::DamagedSave;
+            std::scoped_lock lock{mutex};
+            incoming_save = std::move(*files);
+            return Received::SaveFiles;
+        } else if (*type == PacketType::SaveRequest) {
+            return Received::SaveRequest;
+        } else if (*type == PacketType::Pose) {
+            const auto payload = DeserializePayload(PacketType::Pose, bytes);
+            if (auto pose = payload ? PoseWire::Decode(*payload) : std::nullopt) {
+                std::scoped_lock lock{mutex};
+                remote_pose = std::move(*pose);
+                remote_pose_time = Clock::now();
+            }
+        } else if (*type == PacketType::Inputs) {
+            if (const auto payload = DeserializePayload(PacketType::Inputs, bytes))
+                Lockstep::Network().Receive(*payload);
+        } else if (*type == PacketType::Event) {
+            const auto payload = DeserializePayload(PacketType::Event, bytes);
+            if (auto event = payload ? Events::Decode(*payload) : std::nullopt) {
+                std::scoped_lock lock{mutex};
+                if (incoming_events.size() < 512) incoming_events.push_back(std::move(*event));
             }
         } else if (*type == PacketType::Progress) {
             const auto payload = DeserializePayload(PacketType::Progress, bytes);
@@ -364,6 +555,239 @@ private:
             remote_time = Clock::now();
         }
         return Received::Nothing;
+    }
+
+    std::uint8_t Flags() const { return sync_progress ? HelloSyncProgress : 0; }
+
+    void SendSave(ENetPeer* peer) {
+        const auto root = HostSaveRoot();
+        const auto files = ReadSaveFiles(root);
+        sent_stamp = seen_stamp = SaveStamp(root);
+        // Sent even when empty: the joining player then starts on a blank file menu.
+        if (files.empty()) LOG_WARNING(Core_ARM11, "Co-op: no save files in {}, sending an empty save", root);
+        std::size_t bytes = 0;
+        for (const auto& f : files) bytes += f.data.size();
+        Send(peer, SerializeSaveFiles(files), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+        LOG_INFO(Core_ARM11, "Co-op: sent host save, {} file(s), {} bytes from {}", files.size(), bytes, root);
+    }
+
+    // Joining player still on the file it loaded before connecting: no puppet
+    // and no progress sharing until it plays on the host's save.
+    bool OwnSaveWhileJoining() const { return joining && (!redirect || resync); }
+
+    // At the title screen: a joining player is always on the host's copy
+    // (even before the host's save arrives), anyone else on their own save.
+    void FollowSaveMode() {
+        if (joining) {
+            if (!redirect.exchange(true)) {
+                std::error_code ec;
+                std::filesystem::create_directories(PathOf(CoopSaveRoot()), ec);
+                LOG_INFO(Core_ARM11, "Co-op: joining, save archive on the host's copy {}", CoopSaveRoot());
+            }
+            ApplyPendingSave();
+        } else if (redirect.exchange(false)) {
+            LOG_INFO(Core_ARM11, "Co-op: save archive back to the player's own save");
+            Toast("Co-op off: your own save is back");
+            std::scoped_lock lock{mutex};
+            host_save_text.clear();
+        }
+    }
+    // Joining player: the host's save goes to user/coop/host-save/ and the
+    // game's save archive is redirected there for the rest of this run. The
+    // player's own save is never written while the redirect is on. A save that
+    // arrives during play waits for the title screen: the loaded file stays
+    // where it came from until then.
+    void InstallHostSave(const std::string& host_name) {
+        {
+            std::scoped_lock lock{mutex};
+            pending_save = std::move(incoming_save);
+            incoming_save.clear();
+            pending_host = host_name;
+            has_pending = true;
+        }
+        if (!AtTitle()) {
+            Toast("Host's save received: return to the title screen to play on it");
+            return;
+        }
+        ApplyPendingSave();
+    }
+
+    // Network thread when idle at the title, emulator thread once a file is closed.
+    void ApplyPendingSave() {
+        std::vector<SaveFile> files;
+        std::string host_name;
+        {
+            std::scoped_lock lock{mutex};
+            if (!has_pending.exchange(false)) return;
+            files = std::move(pending_save);
+            pending_save.clear();
+            host_name = pending_host;
+        }
+        std::size_t bytes = 0;
+        for (const auto& f : files) bytes += f.data.size();
+        const auto root = CoopSaveRoot();
+        if (!WriteSaveFiles(root, files)) {
+            LOG_ERROR(Core_ARM11, "Co-op: could not install the host save in {}", root);
+            Toast("Could not install the host's save (see log)");
+            return;
+        }
+        redirect = true;
+        resync = false;
+        {
+            std::scoped_lock lock{mutex};
+            notice.clear();
+        }
+        const auto when = std::time(nullptr);
+        std::tm tm{};
+#ifdef _WIN32
+        localtime_s(&tm, &when);
+#else
+        localtime_r(&when, &tm);
+#endif
+        {
+            std::scoped_lock lock{mutex};
+            host_save_text = fmt::format("{}'s save, received at {:02}:{:02} ({} KB)", host_name, tm.tm_hour,
+                                         tm.tm_min, (bytes + 1023) / 1024);
+        }
+        LOG_INFO(Core_ARM11, "Co-op: host save installed in {} ({} file(s), {} bytes); save archive redirected",
+                 root, files.size(), bytes);
+        Toast("Playing on " + host_name + "'s save: pick it in the file menu");
+    }
+    std::string HostSaveRoot() const {
+        if (!host_root_override.empty()) return host_root_override;
+        return persist ? DefaultSaveRoot() : TestRoot("host");
+    }
+    // Test sessions never touch the real saves.
+    std::string TestRoot(const char* what) const {
+        return (std::filesystem::temp_directory_path() / fmt::format("dekui-coop-{}-{}", what, static_cast<const void*>(this)))
+                   .generic_string() + "/";
+    }
+
+public:
+    std::string CoopSaveRoot() const {
+        if (!coop_root_override.empty()) return coop_root_override;
+        return persist ? DefaultCoopSaveRoot() : TestRoot("coop");
+    }
+    // Emulator thread: the local Link's pose of this frame, sent when connected.
+    void PublishPose(PoseWire::Pose pose) {
+        if (!active) return;
+        {
+            std::scoped_lock lock{mutex};
+            if (status.state != State::Connected) return;
+            pose.form = local.form;
+        }
+        auto bytes = PoseWire::Encode(pose);
+        std::scoped_lock lock{mutex};
+        outgoing_pose = std::move(bytes);
+    }
+    // The partner's latest pose while connected, if newer than max_age.
+    std::optional<PoseWire::Pose> PartnerPose(std::chrono::milliseconds max_age) {
+        std::scoped_lock lock{mutex};
+        if (!active || status.state != State::Connected || !remote_pose ||
+            Clock::now() - remote_pose_time > max_age)
+            return {};
+        return remote_pose;
+    }
+
+    // Emulator thread: the partner's pose for the animated Link, in the same
+    // scene, in the same form: the partner is drawn with the local Link's model,
+    // so a partner in another form keeps the statue of that form.
+    std::optional<CoopClone::WorldPose> CloneSource(const PlayerState& me) {
+        if (!active || !puppet || !animated || OwnSaveWhileJoining()) return {};
+        std::scoped_lock lock{mutex};
+        const auto now = Clock::now();
+        if (status.state != State::Connected || !remote_valid || now - remote_time > 1s || !remote_pose ||
+            now - remote_pose_time > 1s) // a late packet keeps the last pose rather than blinking
+            return {};
+        if (!me.in_game || !remote.in_game || me.scene != remote.scene) return {};
+        if (!PoseWire::SameFormClone(remote_pose->form, me.form, remote_pose->bones.size())) return {};
+        return CoopClone::WorldPose{remote_pose->frame, remote_pose->bones};
+    }
+
+    // Emulator thread: queued for the network thread, only while connected.
+    void SendEvent(const Events::Event& event) {
+        if (!active) return;
+        std::scoped_lock lock{mutex};
+        if (status.state != State::Connected || outgoing_events.size() >= 512) return;
+        outgoing_events.push_back(Events::Encode(event));
+    }
+    std::vector<Events::Event> TakeEvents() {
+        std::scoped_lock lock{mutex};
+        return std::exchange(incoming_events, {});
+    }
+    bool IsJoining() const { return joining; }
+    bool Follow() const { return active && follow && !OwnSaveWhileJoining(); }
+    bool Enemies() const { return active && enemies && !OwnSaveWhileJoining(); }
+    void Notify(std::string text) { Toast(std::move(text)); }
+
+    // Joining player, connected: the host's latest state for the clock.
+    std::optional<PlayerState> HostClock() {
+        if (!joining || !active) return {};
+        std::scoped_lock lock{mutex};
+        if (status.state != State::Connected || !remote_valid || Clock::now() - remote_time > 1s) return {};
+        return remote;
+    }
+    void Notice(std::string text) {
+        std::scoped_lock lock{mutex};
+        notice = std::move(text);
+    }
+    // The joining player's cycle no longer matches the host's: stop sharing
+    // and load the host's save at the title screen.
+    void Resync(std::string text) {
+        if (!resync.exchange(true)) {
+            want_save = true;
+            LOG_INFO(Core_ARM11, "Co-op: out of step with the host ({}), asking for its save", text);
+        }
+        Notice(std::move(text));
+    }
+    bool Resyncing() const { return resync; }    bool Redirected() const { return redirect; }
+    // Tests: what Update records from the game.
+    void SetInGame(bool value) {
+        in_game = value;
+        if (value) last_in_game = Clock::now().time_since_epoch().count();
+        if (!value) FollowSaveMode();
+    }
+    void SetSaveRoots(std::string host_root, std::string coop_root) {
+        host_root_override = std::move(host_root);
+        coop_root_override = std::move(coop_root);
+    }
+    HostSaveInfo HostSave() {
+        HostSaveInfo info;
+        info.active = redirect;
+        info.in_game = in_game;
+        std::scoped_lock lock{mutex};
+        info.text = host_save_text;
+        info.waiting = has_pending;
+        info.joining = joining;
+        info.blocked = OwnSaveWhileJoining();
+        return info;
+    }
+    // Back to the player's own save; only outside a game, where nothing from
+    // the host's save is held in memory.
+    void ApplyHostSaveNow() { ApplyPendingSave(); }
+    // No player actor for a few seconds: title screen or file menu.
+    bool AtTitle() const {
+        const Clock::time_point seen{Clock::duration{last_in_game.load()}};
+        return !in_game && Clock::now() - seen > 4s;
+    }
+
+private:
+
+    // Joining player: adopt the host's progress sharing, saying so when it
+    // differs from this player's own setting.
+    void FollowHost(bool hosting) {
+        if (hosting) return;
+        std::uint8_t flags;
+        {
+            std::scoped_lock lock{mutex};
+            flags = remote_flags;
+        }
+        const int host = (flags & HelloSyncProgress) ? 1 : 0;
+        const int before = host_sync.exchange(host);
+        if (before == host) return;
+        LOG_INFO(Core_ARM11, "Co-op: host sets story progress sharing {}", host ? "on" : "off");
+        if (bool(host) != sync_progress.load() || before >= 0)
+            Toast(host ? "Story progress shared (set by the host)" : "Story progress not shared (set by the host)");
     }
 
     std::string Partner() {
@@ -410,6 +834,7 @@ private:
         if (hosting) Toast(fmt::format("Hosting on port {}", cfg.port));
 
         ENetPeer* peer = nullptr;
+        std::uint8_t sent_flags = 0;
         bool connected = false, greeted = false, rejected = false, give_up = false;
         unsigned attempt = 0;
         auto next_connect = Clock::now(), hello_deadline = Clock::now();
@@ -441,7 +866,7 @@ private:
                 }
             }
             ENetEvent event;
-            while (enet_host_service(host, &event, 4) > 0) {
+            while (enet_host_service(host, &event, cfg.lockstep ? 1 : 4) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_CONNECT:
                     peer = event.peer;
@@ -450,11 +875,13 @@ private:
                     greeted = rejected = false;
                     hello_deadline = Clock::now() + HandshakeTimeout;
                     SetState(State::Handshake, "Connected, checking versions");
-                    Send(peer, SerializeHello(cfg.name), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+                    sent_flags = Flags();
+                    Send(peer, SerializeHello(cfg.name, sent_flags), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
                     {
                         std::scoped_lock lock{mutex};
                         progress_pending = outgoing_progress.has_value();
                     }
+                    if (hosting) SendSave(peer);
                     break;
                 case ENET_EVENT_TYPE_RECEIVE: {
                     std::uint8_t their_version = 0;
@@ -463,6 +890,14 @@ private:
                     if (what == Received::Mismatch) {
                         reject(fmt::format("Version mismatch: partner uses co-op v{}, you use v{}. "
                                            "Both players need the same Dekui build", their_version, Version));
+                    } else if (what == Received::SaveFiles) {
+                        if (!hosting) InstallHostSave(Partner());
+                    } else if (what == Received::SaveRequest) {
+                        if (hosting) SendSave(peer);
+                    } else if (what == Received::DamagedSave) {
+                        if (!hosting) Toast("The host's save arrived damaged; reconnect to try again");
+                    } else if (what == Received::Hello && greeted) {
+                        FollowHost(hosting); // the host changed a shared setting
                     } else if (what == Received::Hello && !greeted) {
                         greeted = true;
                         attempt = 0;
@@ -473,6 +908,12 @@ private:
                             status.partner = name;
                         }
                         Toast(name + " joined");
+                        FollowHost(hosting);
+                        if (cfg.lockstep) {
+                            Lockstep::Network().Start(hosting, LockstepDelay);
+                            LOG_INFO(Core_ARM11, "Co-op lockstep: started with {} (delay {} input updates)", name,
+                                     LockstepDelay);
+                        }
                     }
                     break;
                 }
@@ -481,6 +922,7 @@ private:
                     {
                         const bool was_greeted = greeted;
                         const auto name = Partner();
+                        if (cfg.lockstep && was_greeted) Lockstep::Network().Stop("connection lost; playing alone");
                         peer = nullptr;
                         connected = greeted = false;
                         {
@@ -488,6 +930,7 @@ private:
                             remote_valid = false;
                             remote_name.clear();
                         }
+                        host_sync = -1;
                         if (rejected) break; // keep the reason on screen
                         if (was_greeted) Toast(hosting ? name + " left" : "Connection to " + name + " lost");
                         if (hosting) {
@@ -511,6 +954,33 @@ private:
             }
             if (connected && !greeted && !rejected && Clock::now() > hello_deadline)
                 reject("The partner did not answer the version check (older Dekui build?)");
+            if (connected && greeted && peer && hosting && Flags() != sent_flags) {
+                // Tell the joining player the host's new choice.
+                sent_flags = Flags();
+                Send(peer, SerializeHello(cfg.name, sent_flags), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+            }
+            if (connected && greeted && peer && hosting && Clock::now() - save_checked > 2s) {
+                // Resend the save once it changed and stayed the same for one check
+                // (owl save, Song of Time): the joining player gets it at the title.
+                save_checked = Clock::now();
+                const auto stamp = SaveStamp(HostSaveRoot());
+                if (stamp != sent_stamp && stamp == seen_stamp) SendSave(peer);
+                seen_stamp = stamp;
+            }
+            if (connected && greeted && peer && !hosting && want_save.exchange(false)) {
+                Send(peer, SerializePayload(PacketType::SaveRequest, {}), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+                LOG_INFO(Core_ARM11, "Co-op: asked the host for its save");
+            }
+            if (connected && greeted && peer && cfg.lockstep) {
+                for (const auto& bytes : Lockstep::Network().TakeOutgoing())
+                    Send(peer, SerializePayload(PacketType::Inputs, bytes), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+                if (Clock::now() - lockstep_logged > 10s) {
+                    lockstep_logged = Clock::now();
+                    const auto& net = Lockstep::Network();
+                    LOG_INFO(Core_ARM11, "Co-op lockstep: {} input updates exchanged, {}", net.Exchanged(),
+                             net.Status());
+                }
+            }
             if (connected && greeted && peer) {
                 PlayerState state;
                 bool fresh = false;
@@ -530,6 +1000,20 @@ private:
                 if (progress)
                     Send(peer, SerializePayload(PacketType::Progress, Progress::Bytes(*progress)),
                          ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+                std::string pose_bytes;
+                {
+                    std::scoped_lock lock{mutex};
+                    pose_bytes.swap(outgoing_pose);
+                }
+                std::vector<std::string> events;
+                {
+                    std::scoped_lock lock{mutex};
+                    events.swap(outgoing_events);
+                }
+                for (const auto& e : events)
+                    Send(peer, SerializePayload(PacketType::Event, e), ReliableChannel, ENET_PACKET_FLAG_RELIABLE);
+                if (!pose_bytes.empty())
+                    Send(peer, SerializePayload(PacketType::Pose, pose_bytes), StateChannel, 0); // unreliable
                 if (fresh) {
                     sent_sequence = state.sequence;
                     Send(peer, SerializeState(state), StateChannel, 0); // unreliable, sequenced
@@ -548,7 +1032,16 @@ private:
     std::mutex control_mutex; // Begin/Apply/first load: one restart at a time
     std::uint32_t sequence = 0;
     PlayerState traced{};
-    Clock::time_point trace_time{}, clock_checked{};
+    Clock::time_point trace_time{}, clock_checked{}, save_checked{}, clone_logged{}, lockstep_logged{};
+    static constexpr unsigned LockstepDelay = 8; // input updates (~34 ms) to hide the network trip
+    std::string sent_stamp, seen_stamp; // network thread: host save sizes and times
+    std::atomic<bool> want_save{false}, resync{false};
+    std::string notice; // persistent message (time / Song of Time), under mutex
+    std::string outgoing_pose;                 // encoded, under mutex
+    std::vector<std::string> outgoing_events;  // encoded, under mutex
+    std::vector<Events::Event> incoming_events; // under mutex
+    std::optional<PoseWire::Pose> remote_pose; // under mutex
+    Clock::time_point remote_pose_time{};
 
     std::mutex mutex;
     Config config;
@@ -565,7 +1058,16 @@ private:
     unsigned puppet_spawns = 0, puppet_failures = 0;
     Clock::time_point remote_time{};
     std::atomic<bool> running{false}, active{false};
+    std::atomic<bool> animated{true}, follow{true}, enemies{true};
     std::atomic<bool> puppet{true}, sync_progress{false}, show_status{true}, sync_time{false};
+    std::atomic<int> host_sync{-1}; // joining player: host's progress sharing, -1 unknown
+    std::atomic<bool> redirect{false}, in_game{false}, joining{false}, has_pending{false};
+    std::vector<SaveFile> incoming_save;
+    std::string host_save_text, pending_host;
+    std::vector<SaveFile> pending_save;
+    std::atomic<Clock::rep> last_in_game{0};
+    std::string host_root_override, coop_root_override; // tests
+    std::uint8_t remote_flags = 0;
     std::thread thread;
 };
 
@@ -598,6 +1100,46 @@ Config CurrentConfig() { return Instance().CurrentConfig(); }
 void Apply(const Config& config, bool restart) { Instance().Apply(config, restart); }
 Status CurrentStatus() { return Instance().CurrentStatus(); }
 std::vector<std::string> Toasts() { return Instance().Toasts(); }
+std::optional<bool> HostSyncProgress() { return Instance().HostSync(); }
+HostSaveInfo HostSave() { return Instance().HostSave(); }
+void ApplyHostSaveNow() { Instance().ApplyHostSaveNow(); }
+void PublishPose(const std::vector<std::array<float, 12>>& bones, std::uint64_t frame) {
+    PoseWire::Pose pose;
+    pose.frame = static_cast<std::uint32_t>(frame);
+    pose.bones = bones;
+    Instance().PublishPose(std::move(pose));
+}
+void SendEvent(const Events::Event& event) { Instance().SendEvent(event); }
+std::vector<Events::Event> TakeEvents() { return Instance().TakeEvents(); }
+bool Joining() { return Instance().IsJoining(); }
+bool FollowPartner() { return Instance().Follow(); }
+bool SyncEnemies() { return Instance().Enemies(); }
+void Notify(std::string text) { Instance().Notify(std::move(text)); }
+std::optional<PoseWire::Pose> PartnerPose(std::chrono::milliseconds max_age) {
+    return Instance().PartnerPose(max_age);
+}std::optional<PlayerState> HostClock() { return Instance().HostClock(); }
+std::optional<CoopClone::WorldPose> CloneSource(const PlayerState& me) { return Instance().CloneSource(me); }
+void ClockNotice(std::string text) { Instance().Notice(std::move(text)); }
+void ResyncWithHost(std::string text) { Instance().Resync(std::move(text)); }
+
+std::string RedirectMount(const std::string& mount_point, bool active, const std::string& coop_root) {
+    std::string normal = mount_point;
+    std::replace(normal.begin(), normal.end(), '\\', '/');
+    if (normal.size() < SaveArchiveSuffix.size() ||
+        normal.compare(normal.size() - SaveArchiveSuffix.size(), SaveArchiveSuffix.size(), SaveArchiveSuffix) != 0)
+        return mount_point;
+    return active ? coop_root : mount_point;
+}
+
+std::string SaveArchiveRoot(const std::string& mount_point) {
+    auto& session = Instance();
+    const auto root = RedirectMount(mount_point, session.Redirected(), session.CoopSaveRoot());
+    if (root != mount_point || RedirectMount(mount_point, true, "") != mount_point) {
+        std::scoped_lock lock{save_root_mutex};
+        seen_save_root = mount_point; // the real one, to send when hosting
+    }
+    return root;
+}
 
 std::vector<std::string> LocalAddresses() {
     static std::mutex cache_mutex;
@@ -792,6 +1334,21 @@ std::string SessionSelfTest(std::uint16_t base) {
         client.Apply(c, false);
         if (client.ShowStatus() || client.FreshRemote()) return "toggles not applied";
         if (client.CurrentStatus().state != State::Connected) return "toggle restarted the session";
+
+        // The host decides progress sharing for both players, live.
+        auto h = TestConfig(Mode::Host, base, "H2");
+        h.sync_progress = true;
+        host.Apply(h, false);
+        if (!WaitFor([&] { return client.SyncProgress() && client.HostSync() == true; }, 3s))
+            return "client did not follow the host (on)";
+        const auto shared = client.Toasts();
+        if (std::none_of(shared.begin(), shared.end(), [](const auto& t) { return t.find("set by the host") != std::string::npos; }))
+            return "no set-by-host toast";
+        if (!host.SyncProgress() || host.HostSync()) return "host follows its own setting";
+        h.sync_progress = false;
+        host.Apply(h, false);
+        if (!WaitFor([&] { return !client.SyncProgress() && client.HostSync() == false; }, 3s))
+            return "client did not follow the host (off)";
     }
     // 3. Busy port.
     {
@@ -806,7 +1363,93 @@ std::string SessionSelfTest(std::uint16_t base) {
         if (second.CurrentStatus().text.find("already in use") == std::string::npos)
             return "unclear busy text: " + second.CurrentStatus().text;
     }
-    // 4. Version mismatch, both directions.
+    // 5. The joining player always plays on the host's save, never on its own.
+    {
+        namespace fs = std::filesystem;
+        const auto dir = fs::temp_directory_path() / fmt::format("dekui-coop-save-{}", base);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        const auto host_root = (dir / "host").generic_string() + "/";
+        const auto coop_root = (dir / "coop").generic_string() + "/";
+        const auto empty_root = (dir / "empty").generic_string() + "/";
+        const auto blank_root = (dir / "blank").generic_string() + "/";
+        std::string save0(79384, '\0');
+        for (std::size_t i = 0; i < save0.size(); ++i) save0[i] = char(i * 7 + 3);
+        if (!WriteSaveFiles(host_root, {{"save0.bin", save0}, {"sub/extra.bin", "xyz"}}))
+            return "could not write the host test save";
+        WriteSaveFiles(coop_root, {{"stale.bin", "old"}});
+
+        Session host{false}, client{false};
+        host.SetSaveRoots(host_root, dir.generic_string() + "/unused/");
+        client.SetSaveRoots(dir.generic_string() + "/unused/", coop_root);
+        host.Begin(TestConfig(Mode::Host, base + 5, "H"));
+        // Connecting during play, on the player's own file: no co-op play yet.
+        client.SetInGame(true);
+        client.Begin(TestConfig(Mode::Client, base + 5, "C"));
+        if (!WaitFor([&] { return client.HostSave().waiting; }, 6s))
+            return "host save not received: " + client.CurrentStatus().text;
+        if (client.Redirected()) return "redirected while a file was loaded";
+        if (!client.HostSave().blocked || client.SyncProgress() || client.FreshRemote())
+            return "co-op play allowed on the player's own file";
+        const auto toasts = client.Toasts();
+        if (toasts.empty() || toasts.front().find("title screen") == std::string::npos)
+            return "no return-to-title message";
+        client.SetInGame(false);
+        if (!client.Redirected() || client.HostSave().blocked) return "not on the host's save at the title screen";
+        const auto got = ReadSaveFiles(coop_root);
+        const auto sent = ReadSaveFiles(host_root);
+        if (got.size() != 2 || got.size() != sent.size()) return "wrong file count in the co-op copy";
+        for (std::size_t i = 0; i < got.size(); ++i)
+            if (got[i].path != sent[i].path || got[i].data != sent[i].data) return "co-op copy differs: " + got[i].path;
+        const auto info = client.HostSave();
+        if (!info.active || !info.joining || info.waiting || info.text.find("H's save") == std::string::npos)
+            return "wrong host save info: " + info.text;
+        if (RedirectMount("C:\\x" + std::string(SaveArchiveSuffix), client.Redirected(), client.CoopSaveRoot()) != coop_root)
+            return "archive not redirected";
+        // The animated partner: a pose published by one side reaches the other.
+        {
+            PoseWire::Pose pose;
+            pose.frame = 77;
+            pose.bones.assign(PoseWire::HumanBones, PoseWire::Matrix{0.01f, 0, 0, 1, 0, 0.01f, 0, 2, 0, 0, 0.01f, 3});
+            host.PublishPose(pose);
+            if (!WaitFor([&] { return client.PartnerPose(1s).has_value(); }, 3s)) return "partner pose not received";
+            const auto got = client.PartnerPose(1s);
+            if (got->frame != 77 || got->bones.size() != PoseWire::HumanBones || std::abs(got->bones[5][7] - 2.f) > 1e-3f)
+                return "partner pose damaged";
+        }        // The host saves again (owl, Song of Time): the new save follows.
+        client.SetInGame(true);
+        if (!WriteSaveFiles(host_root, {{"save0.bin", save0 + "2"}})) return "could not rewrite the host save";
+        if (!WaitFor([&] { return client.HostSave().waiting; }, 10s)) return "changed host save not resent";
+        client.SetInGame(false);
+        const auto again = ReadSaveFiles(coop_root);
+        if (again.size() != 1 || again[0].data != save0 + "2") return "new host save not installed";
+        // Out of step (Song of Time): blocked, the save is asked for again.
+        client.SetInGame(true);
+        client.Resync("test resync");
+        if (!client.HostSave().blocked || client.SyncProgress()) return "co-op play allowed while out of step";
+        if (client.Toasts().front() != "test resync") return "no resync message";
+        if (!WaitFor([&] { return client.HostSave().waiting; }, 6s)) return "save request not answered";
+        client.SetInGame(false);
+        if (client.Resyncing() || client.HostSave().blocked) return "still out of step after reloading";        // Co-op off during play keeps the host's copy until the title screen.
+        client.SetInGame(true);
+        client.Apply(TestConfig(Mode::Off, base + 5, "C"), false);
+        if (!client.Redirected()) return "switched saves during play";
+        client.SetInGame(false);
+        if (client.Redirected() || client.HostSave().active) return "own save not back after co-op off";
+
+        // A host without a save: the joining player gets a blank file menu.
+        Session bare{false}, fresh{false};
+        bare.SetSaveRoots(empty_root, dir.generic_string() + "/unused/");
+        fresh.SetSaveRoots(dir.generic_string() + "/unused/", blank_root);
+        WriteSaveFiles(blank_root, {{"save0.bin", "previous host"}});
+        bare.Begin(TestConfig(Mode::Host, base + 6, "E"));
+        fresh.Begin(TestConfig(Mode::Client, base + 6, "F")); // at the title: on the copy at once
+        if (!fresh.Redirected()) return "joining at the title not redirected";
+        if (!WaitFor([&] { return fresh.HostSave().text.find("E's save") != std::string::npos; }, 6s))
+            return "empty host save not installed";
+        if (!ReadSaveFiles(blank_root).empty()) return "blank file menu expected";
+        fs::remove_all(dir, ec);
+    }    // 4. Version mismatch, both directions.
     if (enet_initialize() != 0) return "enet init";
     std::string failure;
     {
@@ -850,7 +1493,7 @@ std::string SessionSelfTest(std::uint16_t base) {
                 if (e.type == ENET_EVENT_TYPE_RECEIVE) enet_packet_destroy(e.packet);
             }
         });
-        if (!seen || client.CurrentStatus().text.find("v2, you use v3") == std::string::npos)
+        if (!seen || client.CurrentStatus().text.find(fmt::format("v2, you use v{}", Version)) == std::string::npos)
             failure = "client did not report version mismatch: " + client.CurrentStatus().text;
         if (old) enet_host_destroy(old);
     }

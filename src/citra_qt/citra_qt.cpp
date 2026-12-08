@@ -2,6 +2,7 @@
 #include "mm3d/game_folder.h"
 #include "mm3d/game_setup.h"
 #include "mm3d/controller_autoconfig.h"
+#include "mm3d/local_player2.h"
 #endif
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/player_settings.h"
@@ -1285,9 +1286,40 @@ void GMainWindow::ConnectWidgetEvents() {
             }
             using namespace MM3D::ControllerAutoConfig;
             const auto& current=Settings::values.current_input_profile;
-            auto mapped=Select(current,InputCommon::GetConnectedControllers(),buttons,analogs,
-                InputCommon::GetControllerButtonBinds,InputCommon::GetControllerAnalogBinds);
-            if(mapped) {
+            if(MM3D::LocalPlayer2::enabled.load()) {
+                // Local player 2: player 1 on the keyboard, player 2 on the first controller.
+                namespace N=Settings::NativeButton;
+                static constexpr std::array<int,10> native{N::A,N::B,N::X,N::Y,N::L,N::R,N::ZL,N::ZR,N::Start,N::Select};
+                MM3D::LocalPlayer2::ControllerBinding binding;
+                if(const auto pads=InputCommon::GetConnectedControllers();!pads.empty()) {
+                    const auto& pad=pads.front();
+                    binding.name=pad.Get("name",pad.Get("guid",""));
+                    for(unsigned i=0;i<native.size();++i)
+                        if(const auto bind=InputCommon::GetControllerButtonBinds(pad,native[i]);bind.Has("engine"))
+                            binding.buttons[i]=bind.Serialize();
+                    if(const auto stick=InputCommon::GetControllerAnalogBinds(pad,Settings::NativeAnalog::CirclePad);stick.Has("engine"))
+                        binding.stick=stick.Serialize();
+                }
+                MM3D::LocalPlayer2::SetController(std::move(binding));
+                const auto keyboard=[](const Settings::InputProfile& p){
+                    return Common::ParamPackage(p.buttons[N::A]).Get("engine","")=="keyboard";};
+                if(!keyboard(current)) {
+                    int index=Settings::values.current_input_profile_index;
+                    if(index>=0&&index<int(Settings::values.input_profiles.size()))Settings::SaveProfile(index);
+                    const auto& profiles=Settings::values.input_profiles;
+                    const auto found=std::find_if(profiles.begin(),profiles.end(),keyboard);
+                    if(found!=profiles.end())index=int(found-profiles.begin());
+                    else {
+                        auto p=current;
+                        p.name="Keyboard";p.buttons=buttons;p.analogs=analogs;
+                        index=int(profiles.size());
+                        Settings::values.input_profiles.push_back(std::move(p));
+                    }
+                    Settings::LoadProfile(index);system.ApplySettings();config->Save();
+                    LOG_INFO(Frontend,"Local player 2: player 1 moved to the keyboard (profile {})",index);
+                }
+            } else if(auto mapped=Select(current,InputCommon::GetConnectedControllers(),buttons,analogs,
+                InputCommon::GetControllerButtonBinds,InputCommon::GetControllerAnalogBinds);mapped) {
                 int index=Settings::values.current_input_profile_index;
                 if(Managed(current,InputCommon::GetControllerButtonBinds,InputCommon::GetControllerAnalogBinds)&&
                    index>=0&&index<int(Settings::values.input_profiles.size())) {

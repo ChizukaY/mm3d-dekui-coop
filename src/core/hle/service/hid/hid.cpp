@@ -27,6 +27,8 @@
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/input_latency.h"
 #include "mm3d/stick_controls.h"
+#include "mm3d/local_player2.h"
+#include "mm3d/lockstep.h"
 #include "mm3d/classic_saving.h"
 #include "mm3d/ocarina_input.h"
 #include "mm3d/file_select_input.h"
@@ -164,6 +166,23 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
 #ifdef ENABLE_MM3D_PRESENTATION
     MM3D::StickControls::Publish((stick_clicks[0]->GetStatus()?MM3D::StickControls::Left:0u)|
                                 (stick_clicks[1]->GetStatus()?MM3D::StickControls::Right:0u));
+    if(MM3D::LocalPlayer2::enabled.load()) {
+        namespace P2=MM3D::LocalPlayer2;
+        if(const unsigned generation=P2::controller_generation.load();generation!=player2_generation) {
+            player2_generation=generation;
+            const auto binding=P2::Controller();
+            for(unsigned i=0;i<player2_buttons.size();++i)
+                player2_buttons[i]=binding.buttons[i].empty()?nullptr:Input::CreateDevice<Input::ButtonDevice>(binding.buttons[i]);
+            player2_stick=binding.stick.empty()?nullptr:Input::CreateDevice<Input::AnalogDevice>(binding.stick);
+            LOG_INFO(Service_HID,"Local player 2: controller {}",binding.stick.empty()?"none (numeric keypad)":binding.name);
+        }
+        u32 held=0;
+        for(unsigned i=0;i<player2_buttons.size();++i)
+            if(player2_buttons[i]&&player2_buttons[i]->GetStatus())held|=P2::ControllerButtons[i];
+        float x=0,y=0;
+        if(player2_stick)std::tie(x,y)=player2_stick->GetStatus();
+        P2::pad_buttons=held;P2::pad_x=x;P2::pad_y=y;
+    }
 #endif
 
     if (artic_controller.get() && artic_controller->IsReady()) {
@@ -278,6 +297,8 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         MM3D::OcarinaInput::Filter(state.hex);
         MM3D::ClassicSaving::FilterArrivalPad(state.hex,circle_pad_x,circle_pad_y);
         MM3D::FileSelectInput::Filter(state.hex,circle_pad_x,circle_pad_y);
+        // Both players' pads for this update (recorded or replayed for lockstep research).
+        MM3D::Lockstep::Pad(state.hex,circle_pad_x,circle_pad_y);
 #endif
 
         const DirectionState direction = GetStickDirectionState(circle_pad_x, circle_pad_y);

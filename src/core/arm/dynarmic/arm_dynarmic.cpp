@@ -82,9 +82,21 @@
 #include "mm3d/classic_file_marker.h"
 #include "mm3d/widescreen.h"
 #include "mm3d/coop/coop.h"
+#include "mm3d/coop/coop_clone.h"
 #include "mm3d/coop/coop_probe.h"
 #include "mm3d/coop/coop_puppet.h"
+#include "mm3d/coop/coop_player2.h"
+#include "mm3d/coop/coop_wallet.h"
+#include "mm3d/coop/coop_team.h"
+#include "mm3d/coop/coop_lockstep.h"
+#include "mm3d/coop/coop_resync.h"
+#include "common/hash.h"
+#include "common/zstd_compression.h"
+#include "core/hle/kernel/vm_manager.h"
 #include "mm3d/coop/coop_sync.h"
+#include "mm3d/coop/coop_warp.h"
+#include "mm3d/coop/coop_skeleton.h"
+#include "mm3d/coop/coop_enemies.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #endif
@@ -207,8 +219,376 @@ public:
     MM3D::StickControls::Hook stick_controls_hook;
     MM3D::Coop::Puppet coop_puppet;
     MM3D::Coop::ProgressSync coop_progress;
+    MM3D::Coop::TimeSync coop_time;
+    MM3D::Coop::WarpSync coop_warp;
+    MM3D::Coop::PlayerSkeleton coop_skeleton;
+    MM3D::Coop::EnemySync coop_enemies;
+    MM3D::Coop::SecondPlayer coop_player2;      // local player 2 (experimental)
+    MM3D::LocalPlayer2::PadBuilder player2_pad;
+    MM3D::LocalPlayer2::Zoom player2_zoom;
+    MM3D::Coop::WalletSwap player2_wallet;
+    unsigned player2_ticks=0;
+    MM3D::Coop::Hearts player2_hearts;
+    MM3D::Coop::Aggro player2_aggro;
+    u32 player1_buttons=0;
+    bool player2_pickup=false,player1_busy=false;
+    unsigned p1_select=0,p2_select=0;
+    std::array<float,3> camera_shift{};
+    std::array<float,3> camera_written{};
+    std::array<float,3> at_written{},eye_before{},at_before{};u32 shifted_view=0,view_loads=0; // UnshiftView
+    unsigned coop_call_kernel=0; // kernel calls during a co-op SpawnActor call
+    std::optional<u32> draw_seed; // lockstep: the random seed when this frame's drawing began
+    u64 hash_frame=0; // DEKUI_HASH_LOG
+    u32 seen_joins=0;  // player 1's join presses handled
+    bool hash_was_in_game=false,left_title=false; // lockstep hash checks after the title demo
+    std::map<u32,u32> rand_callers;u32 rand_calls=0; // DEKUI_RAND_TRACE
+    // Local player 2: the view's eye and target moved toward the second Link,
+    // once per frame, as the view's matrices are built (the game copies its
+    // camera into the view every frame, so nothing accumulates).
+    void ShiftView(u32 view) {
+        const auto rf=[&](u32 o){return std::bit_cast<float>(memory.Read32(view+o));};
+        const std::array<float,3> eye{rf(0x28),rf(0x2c),rf(0x30)};
+        ++view_loads;
+        if(eye==camera_written)return; // this frame's already moved (second load), or not copied again
+        float size=0;
+        for(unsigned i=0;i<3;++i) {
+            camera_shift[i]+=(MM3D::Coop::camera_target[i].load()-camera_shift[i])*.12f;
+            size+=std::abs(camera_shift[i]);
+        }
+        if(!std::isfinite(size)) camera_shift={};
+        if(size<.5f||!std::isfinite(size)) { camera_written=eye; return; }
+        // The target moves toward the midpoint; the eye moves with it and backs
+        // away along the view line, so both Links stay in sight even when player 2
+        // is behind the camera.
+        const std::array<float,3> at{rf(0x34),rf(0x38),rf(0x3c)};
+        std::array<float,3> back{eye[0]-at[0],eye[1]-at[1],eye[2]-at[2]};
+        const float len=std::sqrt(back[0]*back[0]+back[1]*back[1]+back[2]*back[2]);
+        const float extra=!MM3D::Coop::camera_pull.load()?0.f:std::min(std::sqrt(camera_shift[0]*camera_shift[0]+camera_shift[2]*camera_shift[2])*1.5f,400.f);
+        for(unsigned i=0;i<3;++i) {
+            const float away=len>1.f&&std::isfinite(len)?back[i]/len*extra:0.f;
+            memory.Write32(view+0x28+i*4,std::bit_cast<u32>(eye[i]+camera_shift[i]+away));
+            memory.Write32(view+0x34+i*4,std::bit_cast<u32>(at[i]+camera_shift[i]));
+            camera_written[i]=eye[i]+camera_shift[i]+away;
+            at_written[i]=at[i]+camera_shift[i];
+        }
+        shifted_view=view;eye_before=eye;at_before=at;
+    }
+    // Online lockstep: the moved view is for this PC's picture only. At the next game
+    // update the game's own eye and target are put back, so the game (the Links' stick
+    // direction and the rest) reads the same camera on both PCs.
+    void UnshiftView() {
+        if(!shifted_view)return;
+        const u32 view=shifted_view;shifted_view=0;
+        const auto rf=[&](u32 o){return std::bit_cast<float>(memory.Read32(view+o));};
+        static unsigned restored=0,skipped=0;
+        if(std::array<float,3>{rf(0x28),rf(0x2c),rf(0x30)}!=camera_written||
+           std::array<float,3>{rf(0x34),rf(0x38),rf(0x3c)}!=at_written) {++skipped;return;} // copied again by the game
+        if(++restored%300==1)LOG_INFO(Core_ARM11,"Lockstep view: {} restored, {} already copied again (view {:08X}), {} view loads",restored,skipped,view,view_loads);
+        for(unsigned i=0;i<3;++i) {
+            memory.Write32(view+0x28+i*4,std::bit_cast<u32>(eye_before[i]));
+            memory.Write32(view+0x34+i*4,std::bit_cast<u32>(at_before[i]));
+        }
+        camera_written={}; // the next view is moved again
+    }
+    // Lockstep own view (coop_lockstep.h): what the game reads from the picture (its 3x4
+    // view matrix at play+0x374, its 4x4 view-projection at play+0xC474, which actors
+    // are in sight) is made from the game's own camera with the same arithmetic on both
+    // PCs, and an actor in sight of player 2's view counts as in sight on both.
+    struct Sight {std::array<float,12> v{};std::array<float,16> vp{};};
+    std::optional<Sight> sight;u64 sight_frame=~0ull;
+    std::array<u32,16> sight_saved{};bool sight_swapped=false,sight_two=false;
+    std::array<float,3> sight_d{};float sight_distance=0,sight_extent=0,sight_down=0;
+    unsigned sight_frames=0,sight_promoted=0;
+    std::optional<Sight> SightFrom(u32 game,const std::array<float,3>& eye,const std::array<float,3>& at,u32 view) {
+        const auto rf=[&](u32 a){return std::bit_cast<float>(memory.Read32(a));};
+        const std::array<float,3> up{rf(view+0x40),rf(view+0x44),rf(view+0x48)};
+        const auto norm=[](std::array<float,3>& a){
+            const float l=std::sqrt(a[0]*a[0]+a[1]*a[1]+a[2]*a[2]);
+            if(!std::isfinite(l)||!(l>1e-6f))return false;
+            for(auto& x:a)x/=l;
+            return true;
+        };
+        const auto cross=[](const std::array<float,3>& a,const std::array<float,3>& b){
+            return std::array<float,3>{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
+        };
+        std::array<float,3> look{at[0]-eye[0],at[1]-eye[1],at[2]-eye[2]};
+        if(!norm(look))return std::nullopt;
+        auto right=cross(look,up);
+        if(!norm(right))return std::nullopt;
+        const std::array<float,3> back{-look[0],-look[1],-look[2]};
+        const std::array<std::array<float,3>,3> r{right,cross(back,right),back};
+        Sight s;
+        for(unsigned i=0;i<3;++i) {
+            for(unsigned j=0;j<3;++j)s.v[i*4+j]=r[i][j];
+            s.v[i*4+3]=-(r[i][0]*eye[0]+r[i][1]*eye[1]+r[i][2]*eye[2]);
+        }
+        for(unsigned i=0;i<4;++i)
+            for(unsigned j=0;j<4;++j) {
+                float sum=j==3?rf(game+0x2b4+(i*4+3)*4):0.f; // projection (row major) times view
+                for(unsigned k=0;k<3;++k)sum+=rf(game+0x2b4+(i*4+k)*4)*s.v[k*4+j];
+                s.vp[i*4+j]=sum;
+            }
+        for(const float f:s.vp)if(!std::isfinite(f))return std::nullopt;
+        return s;
+    }
+    // The game's eye and target (this PC's view may be moved while drawing).
+    std::optional<std::pair<std::array<float,3>,std::array<float,3>>> GameCamera(u32 view) {
+        if(shifted_view==view)return std::pair{eye_before,at_before};
+        const auto rf=[&](u32 o){return std::bit_cast<float>(memory.Read32(view+o));};
+        return std::pair{std::array<float,3>{rf(0x28),rf(0x2c),rf(0x30)},std::array<float,3>{rf(0x34),rf(0x38),rf(0x3c)}};
+    }
+    // Game update: the matrices the drawing left are replaced by the shared ones.
+    void SightUpdate() {
+        if(!MM3D::Lockstep::Network().ViewsDiffer())return;
+        struct G{Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} guest{memory};
+        const auto game=MM3D::Coop::PlayContext(guest);
+        const u32 view=memory.Read32(MM3D::CameraLive::CameraPointer);
+        if(!game||!view)return;
+        const auto cam=GameCamera(view);
+        const auto s=cam?SightFrom(*game,cam->first,cam->second,view):std::nullopt;
+        if(!s)return;
+        for(unsigned i=0;i<12;++i)memory.Write32(*game+0x374+i*4,std::bit_cast<u32>(s->v[i]));
+        for(unsigned i=0;i<16;++i)memory.Write32(*game+0xc474+i*4,std::bit_cast<u32>(s->vp[i]));
+    }
+    // Lockstep resync (coop_resync.h), game thread, at a game update both PCs reached:
+    // the host sends the game memory pages that differ, the joining PC writes them.
+    void LockstepResync() {
+        namespace R=MM3D::Lockstep::Resync;
+        auto& net=MM3D::Lockstep::Network();
+        const auto start=std::chrono::steady_clock::now();
+        const auto ms=[&]{return unsigned(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count());};
+        const auto process=parent.system.Kernel().GetCurrentProcess();
+        const auto fail=[&](const char* why){LOG_WARNING(Core_ARM11,"Lockstep resync at update {} failed: {}",hash_frame,why);net.ResyncDone(hash_frame,ms(),false);};
+        if(!process){fail("no process");return;}
+        std::vector<R::Region> regions;
+        static unsigned listed=0;
+        for(const auto& [base,vma]:process->vm_manager.vma_map) {
+            if(vma.type!=Kernel::VMAType::BackingMemory)continue;
+            const auto state=vma.meminfo_state;
+            const bool take=(u8(vma.permissions)&u8(Kernel::VMAPermission::Write))&&R::Wanted(base,vma.size)&&
+                base+vma.size<=0x1F000000&& // not VRAM, thread-local storage or the shared pages
+                (state==Kernel::MemoryState::Private||state==Kernel::MemoryState::Continuous||
+                 state==Kernel::MemoryState::Aliased||state==Kernel::MemoryState::Locked);
+            if(listed<2)LOG_INFO(Core_ARM11,"Lockstep resync: memory {:08X}+{:X} perm {} state {}{}",base,vma.size,
+                                 u8(vma.permissions),u8(state),take?" (synced)":"");
+            if(take)regions.push_back({base,vma.size});
+        }
+        ++listed;
+        std::vector<u8> mem(R::Pages(regions)*R::PageSize);
+        std::size_t off=0;
+        for(const auto& r:regions){memory.ReadBlock(*process,r.base,mem.data()+off,r.size);off+=r.size;}
+        std::vector<u64> hashes(R::Pages(regions));
+        for(std::size_t i=0;i<hashes.size();++i)hashes[i]=Common::ComputeHash64(mem.data()+i*R::PageSize,R::PageSize);
+        constexpr std::chrono::milliseconds wait{30000};
+        if(net.Hosting()) {
+            net.Post(R::Encode(R::Hashes{hash_frame,regions,hashes}));
+            const auto need_bytes=net.WaitFor('N',wait);
+            const auto need=need_bytes?R::DecodeNeed(*need_bytes):std::nullopt;
+            if(!need||need->first!=hash_frame){fail("no page list from the joining PC");return;}
+            const auto raw=R::PagesRaw(need->second,mem);
+            const auto packed=Common::Compression::CompressDataZSTD(
+                std::span<const u8>(reinterpret_cast<const u8*>(raw.data()),raw.size()),1);
+            net.Post(R::EncodePages(hash_frame,std::string_view(reinterpret_cast<const char*>(packed.data()),packed.size())));
+            LOG_INFO(Core_ARM11,"Lockstep resync at update {}: {} of {} pages ({} KiB in {} regions) sent, {} KiB packed, {} ms",
+                     hash_frame,need->second.size(),hashes.size(),mem.size()/1024,regions.size(),packed.size()/1024,ms());
+        } else {
+            const auto host_bytes=net.WaitFor('S',wait);
+            const auto host=host_bytes?R::DecodeHashes(*host_bytes):std::nullopt;
+            if(!host||host->update!=hash_frame){fail(host?"the host is at another update":"no page hashes from the host");return;}
+            if(host->regions!=regions){fail("the game memory is laid out differently");return;}
+            const auto pages=R::Differing(host->pages,hashes);
+            net.Post(R::EncodeNeed(hash_frame,pages));
+            const auto data=net.WaitFor('P',wait);
+            if(!data||data->size()<9||MM3D::Lockstep::Wire::Get(*data,1,8)!=hash_frame){fail("no pages from the host");return;}
+            const auto raw=Common::Compression::DecompressDataZSTD(
+                std::span<const u8>(reinterpret_cast<const u8*>(data->data())+9,data->size()-9));
+            unsigned written=0;
+            const bool ok=R::ForEachPage(std::string_view(reinterpret_cast<const char*>(raw.data()),raw.size()),
+                [&](u32 page,std::string_view bytes){
+                    if(const auto at=R::Address(regions,page)){memory.WriteBlock(*process,*at,bytes.data(),bytes.size());++written;}
+                });
+            if(!ok||written!=pages.size()){fail("damaged pages");return;}
+            LOG_INFO(Core_ARM11,"Lockstep resync at update {}: {} of {} pages differed and were written, {} ms",
+                     hash_frame,written,hashes.size(),ms());
+        }
+        net.ResyncDone(hash_frame,ms(),true);
+        MM3D::LocalPlayer2::SetStatus(fmt::format("P2: resynced from the host ({} ms)",ms()));
+    }
+    // Local player 2 as a team (coop_team.h): revive and the off-screen arrow.
+    template<class G> void TeamTick(G& guest,const MM3D::Coop::PlayerState& local) {
+        namespace C=MM3D::Coop;
+        const bool on=MM3D::LocalPlayer2::enabled.load();
+        player2_aggro.Frame();
+        const auto game=local.in_game?C::PlayContext(guest):std::nullopt;
+        const u32 p1=game?guest.Read(*game+C::Aggro::PlayerHead).value_or(0):0;
+        const u32 p2=on?coop_player2.Actor():0;
+        const auto pos1=p1?C::ActorPosition(guest,p1):std::nullopt;
+        const auto pos2=p2?C::ActorPosition(guest,p2):std::nullopt;
+        // Lockstep research (DEKUI_HASH_LOG=1): every 60 game updates, a hash of the
+        // save data in memory and the Links' places, to compare two runs of a movie.
+        // Online lockstep sends the same hash to the partner to find a desync.
+        static const bool hash_log=std::getenv("DEKUI_HASH_LOG")!=nullptr;
+        auto& lockstep=MM3D::Lockstep::Network();
+        if(hash_was_in_game&&!local.in_game)left_title=true;
+        hash_was_in_game=local.in_game;
+        if(++hash_frame%60==0&&(hash_log||lockstep.Active())) { // counted from power-on on both PCs
+            u64 h=1469598103934665603ull;
+            const auto mix=[&](u32 v){for(int i=0;i<4;++i){h^=(v>>(8*i))&0xff;h*=1099511628211ull;}};
+            std::vector<u32> region;region.reserve(0x500);
+            for(u32 a=0x7751dc;a<0x7751dc+0x1400;a+=4){region.push_back(guest.Read(a).value_or(0));mix(region.back());}
+            // The game's random seed (Rand_Next at 0x14F55C), hashed; two more generator words,
+            // only dumped: they follow what this PC's view shows (online each PC's view
+            // follows its own Link) while the game itself stays the same.
+            for(u32 a:{0x656b9cu,0x6b08f8u,0x6a0dd8u}){region.push_back(guest.Read(a).value_or(0));if(a==0x656b9cu)mix(region.back());}
+            if(const char* dump=std::getenv("DEKUI_HASH_DUMP");dump&&hash_frame<=36000) {
+                // Research: the hashed save data, to see which words differ between runs.
+                if(std::FILE* out=std::fopen(fmt::format("{}/hash-{:05}.bin",dump,hash_frame).c_str(),"wb")) {
+                    std::fwrite(region.data(),4,region.size(),out);std::fclose(out);
+                }
+                // DEKUI_HASH_DUMP_PLAY=1: the game's play state too (0x20000 bytes from GlobalContext).
+                static const bool play_dump=std::getenv("DEKUI_HASH_DUMP_PLAY")!=nullptr;
+                if(play_dump&&game)
+                    if(std::FILE* out=std::fopen(fmt::format("{}/play-{:05}.bin",dump,hash_frame).c_str(),"wb")) {
+                        std::vector<u32> words;words.reserve(0x8000);
+                        for(u32 a=*game;a<*game+0x20000;a+=4)words.push_back(guest.Read(a).value_or(0));
+                        std::fwrite(words.data(),4,words.size(),out);std::fclose(out);
+                    }
+            }
+            const auto mix_pos=[&](const auto& p){if(p)for(float f:*p)mix(std::bit_cast<u32>(f));};
+            mix_pos(pos1);mix_pos(pos2);
+            // The title demo before the file select differs between runs (and is replaced
+            // by the loaded file): checks start once a file is played.
+            if(left_title&&local.in_game)lockstep.LocalHash(hash_frame,h);
+            if(MM3D::Lockstep::RandTrace()) {
+                // Research: who drew random numbers in these 60 updates (return addresses).
+                std::string callers;
+                for(const auto& [lr,n]:rand_callers)callers+=fmt::format(" {:X}x{}",lr,n);
+                LOG_INFO(Core_ARM11,"Lockstep rand update {}: {} calls:{}",hash_frame,rand_calls,callers);
+                rand_callers.clear();rand_calls=0;
+            }
+            if(hash_log)LOG_INFO(Core_ARM11,"Lockstep hash update {}: {:016X} seed {:08X} in_game {} scene {:02X} Link {} P2 {}",hash_frame,h,
+                     region[0x500],local.in_game,local.scene,
+                     pos1?fmt::format("{:.2f} {:.2f} {:.2f} [{:08X}{:08X}{:08X}]",(*pos1)[0],(*pos1)[1],(*pos1)[2],
+                         std::bit_cast<u32>((*pos1)[0]),std::bit_cast<u32>((*pos1)[1]),std::bit_cast<u32>((*pos1)[2])):std::string("-"),
+                     pos2?fmt::format("{:.2f} {:.2f} {:.2f} [{:08X}{:08X}{:08X}]",(*pos2)[0],(*pos2)[1],(*pos2)[2],
+                         std::bit_cast<u32>((*pos2)[0]),std::bit_cast<u32>((*pos2)[1]),std::bit_cast<u32>((*pos2)[2])):std::string("-"));
+        }
+        std::string text;
+        // Cutscene, talking, door (player 1 frozen): player 2 hidden and still.
+        const bool was_busy=player1_busy;
+        player1_busy=on&&p1&&p2&&(guest.Read(p1+0x11db0).value_or(0)&0x30000000u);
+        if(was_busy&&!player1_busy&&pos1&&pos2&&C::Distance(*pos1,*pos2)>250.f) {
+            coop_player2.Bring(guest,local);
+            LOG_INFO(Core_ARM11,"Local player 2: back next to Link after a cutscene");
+        }
+        // Hold Select 1 s: player 2 to player 1 (pad Select or keypad *); keyboard C: player 1 to player 2.
+        const u32 p2_buttons=MM3D::LocalPlayer2::Frame().buttons;
+        p2_select=on&&p2&&!player1_busy&&(p2_buttons&MM3D::LocalPlayer2::Select)?p2_select+1:0;
+        const u32 joins=MM3D::LocalPlayer2::frame_joins.load();
+        const bool join=joins!=seen_joins;
+        seen_joins=joins;
+        p1_select=on&&p2&&!player1_busy&&join?30:0;
+        if(p2_select==30) {
+            coop_player2.Bring(guest,local);
+            LOG_INFO(Core_ARM11,"Local player 2: teleported to player 1 (Select)");
+        }
+        if(p1_select==30&&pos2) {
+            for(unsigned i=0;i<3;++i) {
+                guest.Write(p1+0x24+i*4,std::bit_cast<u32>((*pos2)[i]+(i==0?40.f:0.f)));
+                guest.Write(p1+0x64+i*4,0);
+            }
+            LOG_INFO(Core_ARM11,"Local player 2: player 1 teleported to player 2 (Select)");
+        }
+        // The view between the two (40% toward player 2), while they play.
+        // Online lockstep: the game's camera follows player 1 on both PCs, with no pull-back.
+        // With lockstep_own_view the joining PC's view is that camera carried over to player 2
+        // (same direction, so player 2's stick means the same on both PCs), as the view is built.
+        {
+            std::array<float,3> shift{};
+            const auto& net=MM3D::Lockstep::Network();
+            const bool lockstep=net.Wanted();
+            const bool follow_p2=lockstep&&net.Active()&&!net.Hosting()&&MM3D::Lockstep::own_view.load();
+            if(follow_p2) {
+                if(on&&p2&&!player1_busy&&pos1&&pos2&&!player2_hearts.Player2Down())
+                    for(unsigned i=0;i<3;++i)shift[i]=(*pos2)[i]-(*pos1)[i];
+            } else if(!lockstep&&on&&p2&&C::team_camera.load()&&!player1_busy&&pos1&&pos2&&!player2_hearts.Player2Down()&&
+               C::Distance(*pos1,*pos2)<700.f)
+                for(unsigned i=0;i<3;++i)shift[i]=((*pos2)[i]-(*pos1)[i])*.5f; // the midpoint
+            C::camera_pull=!lockstep; // the view backs away to show both Links (local play only)
+            for(unsigned i=0;i<3;++i)C::camera_target[i]=shift[i];
+        }
+        // Test aid: DEKUI_TEST_WARP=<entrance, hex> goes there 10 s into the game (after the file select).
+        static bool left_game=false;static unsigned warp_ticks=0;
+        if(!game){left_game=true;warp_ticks=0;} // the title demo plays before any file select
+        if(const char* warp=std::getenv("DEKUI_TEST_WARP");warp&&left_game&&on&&p2&&game&&!player1_busy) {
+            static bool warped=false; // once: a scene change also leaves the Play state for a moment
+            if(!warped&&++warp_ticks==300) {
+                warped=true;
+                const u32 entrance=std::strtoul(warp,nullptr,16)&0xffff;
+                C::Set(guest,*game+0xc52e,entrance,2);
+                C::Set(guest,*game+0xc533,2,1);
+                C::Set(guest,*game+0xc529,20,1);
+                LOG_INFO(Core_ARM11,"Local player 2: test warp to entrance {:04X}",entrance);
+            }
+        }
+        if(on&&C::team_hearts.load()&&game&&p2) {
+            // Test aid: DEKUI_P2_KO=1 (player 1) or 2 (player 2) knocks that player
+            // out 20 s after the second Link appears, once, to try reviving.
+            static unsigned ko_ticks=0;static bool ko_done=false;
+            if(const char* ko=std::getenv("DEKUI_P2_KO");ko&&!ko_done&&++ko_ticks==600) {
+                ko_done=true;
+                if(*ko=='1')C::Set(guest,C::Hearts::HealthAt,0,2);
+                else player2_hearts.SetPlayer2Health(0);
+                LOG_INFO(Core_ARM11,"Local player 2: test knock-out of player {}",*ko);
+            }
+        }
+        if(on&&C::team_hearts.load()&&game) {
+            const auto outcome=player2_hearts.Tick(guest,pos1,pos2,(player1_buttons&1)!=0,
+                (MM3D::LocalPlayer2::Frame().buttons&MM3D::LocalPlayer2::A)!=0,p2!=0);
+            if(outcome==C::Hearts::Outcome::RespawnPlayer2) {
+                coop_player2.Bring(guest,local);
+                LOG_INFO(Core_ARM11,"Local player 2: not revived in time, back next to Link with 3 hearts");
+            } else if(outcome==C::Hearts::Outcome::GameOver) {
+                LOG_INFO(Core_ARM11,"Local player 2: nobody revived player 1 (or both down): game over");
+            } else if(outcome==C::Hearts::Outcome::Revived) {
+                LOG_INFO(Core_ARM11,"Local player 2: revived");
+            }
+            static bool down1=false,down2=false;
+            if(player2_hearts.Player1Down()!=down1||player2_hearts.Player2Down()!=down2) {
+                down1=player2_hearts.Player1Down();down2=player2_hearts.Player2Down();
+                LOG_INFO(Core_ARM11,"Local player 2: down P1={} P2={}",down1,down2);
+            }
+            if(static unsigned fairies=0;player2_hearts.fairies_used!=fairies) {
+                fairies=player2_hearts.fairies_used;
+                LOG_INFO(Core_ARM11,"Local player 2: a bottled fairy saved a player");
+            }
+            text=player2_hearts.Text();
+        }
+        if(!game) {
+            player2_hearts.Reset();
+            player2_wallet.Reset();
+        }
+        if(on&&C::team_enemies.load()&&p2)text+=(text.empty()?"":"\n")+fmt::format("enemies on P2: {}",player2_aggro.Retargeted());
+        MM3D::LocalPlayer2::SetTeamText(text);
+        // Off-screen arrow: local player 2, or the online partner's puppet.
+        const u32 other=p2?p2:(C::Active()?coop_puppet.Actor():0);
+        auto there=other?C::ActorPosition(guest,other):std::nullopt;
+        bool shown=false;
+        if(C::team_arrow.load()&&pos1&&there&&!player1_busy) {
+            (*there)[1]+=35.f;
+            if(static unsigned logged=0;logged<3&&++player2_ticks%300==0) {
+                ++logged;std::string mtx;const u32 o=guest.Read(0x656b5c).value_or(0);
+                for(u32 i=0;i<16&&o;++i)mtx+=fmt::format("{:.3f} ",std::bit_cast<float>(guest.Read(o+0xbc+i*4).value_or(0)));
+                LOG_INFO(Core_ARM11,"Local player 2: projection fov {:.1f} matrix {}",std::bit_cast<float>(guest.Read(o+0x18).value_or(0)),mtx);
+            }
+            if(const auto s=C::Project(guest,*there,*pos1)) {
+                shown=true;C::arrow_x=s->x;C::arrow_y=s->y;C::arrow_distance=s->distance;C::arrow_front=s->front;
+            }
+        }
+        C::arrow_shown=shown;
+    }
     struct CoopGuestCall {
-        bool active=false;
+        bool active=false,player2=false;
         MM3D::Coop::SpawnRequest request;
         std::array<u32,16> regs{};
         std::array<u32,64> ext{};
@@ -267,6 +647,50 @@ public:
             const auto process=parent.system.Kernel().GetCurrentProcess();
             if(process&&process->codeset&&process->codeset->program_id==0x0004000000125500ULL&&MM3D::ClassicSaving::CodeMatches(code))
                 return MM3D::ClassicSaving::Instruction(vaddr,*instruction);
+        }
+        if(instruction&&MM3D::Coop::Aggro::Instruction(vaddr,*instruction)!=*instruction) {
+            const auto process=parent.system.Kernel().GetCurrentProcess();
+            if(process&&process->codeset&&process->codeset->program_id==0x0004000000125500ULL)
+                return MM3D::Coop::Aggro::Instruction(vaddr,*instruction);
+        }
+        if(instruction&&MM3D::Coop::Wallet::Instruction(vaddr,*instruction)!=*instruction) {
+            const auto process=parent.system.Kernel().GetCurrentProcess();
+            if(process&&process->codeset&&process->codeset->program_id==0x0004000000125500ULL)
+                return MM3D::Coop::Wallet::Instruction(vaddr,*instruction);
+        }
+        if(instruction&&MM3D::Lockstep::RandTrace())
+            for(std::size_t i=0;i<MM3D::Lockstep::RandHooks.size();++i)
+                if(vaddr==MM3D::Lockstep::RandHooks[i].pc&&*instruction==MM3D::Lockstep::RandHooks[i].word)
+                    return 0xef000000u|(MM3D::Lockstep::RandSVC+u32(i));
+        // Lockstep: the game seeds its random numbers from the 3DS tick count, which differs
+        // from PC to PC; Rand_Seed takes a seed made from the old one instead (coop_lockstep.h).
+        if(instruction&&vaddr==MM3D::Lockstep::SeedPC&&*instruction==MM3D::Lockstep::SeedWord) {
+            const auto process=parent.system.Kernel().GetCurrentProcess();
+            if(process&&process->codeset&&process->codeset->program_id==0x0004000000125500ULL&&MM3D::Lockstep::FixedSeed()) {
+                LOG_INFO(Core_ARM11,"Lockstep: random seed from the game, not the clock");
+                return 0xef000000u|MM3D::Lockstep::SeedSVC;
+            }
+        }
+        // Local player 2: the spawned second Player takes Link's object slot (coop_player2.h).
+        if(instruction&&vaddr==MM3D::Coop::SecondPlayer::InitSlotPC&&*instruction==MM3D::Coop::SecondPlayer::InitSlotWord) {
+            const auto process=parent.system.Kernel().GetCurrentProcess();
+            if(process&&process->codeset&&process->codeset->program_id==0x0004000000125500ULL)
+                return 0xef000000u|MM3D::Coop::SecondPlayer::InitSlotSVC;
+        }
+        // Lockstep own view: Actor_DrawAll's projection and in-sight test (coop_lockstep.h).
+        if(instruction)
+            for(std::size_t i=0;i<MM3D::Lockstep::SightHooks.size();++i)
+                if(vaddr==MM3D::Lockstep::SightHooks[i].pc&&*instruction==MM3D::Lockstep::SightHooks[i].word) {
+                    struct CodeMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} code{memory};
+                    const auto process=parent.system.Kernel().GetCurrentProcess();
+                    if(process&&process->codeset&&process->codeset->program_id==0x0004000000125500ULL&&MM3D::Lockstep::FixedSeed()&&
+                       MM3D::ActorDrawDistance::CodeMatches(code,MM3D::ActorDrawDistance::PC))
+                        return 0xef000000u|(MM3D::Lockstep::SightSVC+u32(i));
+                }
+        if(instruction&&MM3D::LocalPlayer2::Instruction(vaddr,*instruction)!=*instruction) {
+            const auto process=parent.system.Kernel().GetCurrentProcess();
+            if(process&&process->codeset&&process->codeset->program_id==0x0004000000125500ULL)
+                return MM3D::LocalPlayer2::Instruction(vaddr,*instruction);
         }
         if(instruction&&MM3D::StickControls::Instruction(vaddr,*instruction)!=*instruction) {
             struct CodeMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} code{memory};
@@ -743,11 +1167,122 @@ public:
             }
             return;
         }
+        if(swi==MM3D::Coop::Wallet::ReturnSVC) {
+            // After Player_UpdateCommon (local player 2): player 1's wallet back.
+            auto& r=parent.jit->Regs();
+            r[0]=39; // displaced MOV r0,#39
+            struct GuestMemory {Memory::MemorySystem& memory;
+                std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}
+                void Write(u32 at,u32 value){memory.Write32(at,value);}} guest{memory};
+            if(player2_wallet.Active())player2_wallet.End(guest);
+            player2_hearts.End(guest); // the real hearts back (either player)
+            return;
+        }
+        if(swi==MM3D::Coop::Aggro::CallSVC) {
+            // Actor_UpdateAll's BLX r2 (the actor's update): an enemy nearer to
+            // local player 2 sees it as "the player" for this update.
+            auto& r=parent.jit->Regs();
+            struct GuestMemory {Memory::MemorySystem& memory;
+                std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}
+                void Write(u32 at,u32 value){memory.Write32(at,value);}} guest{memory};
+            if(MM3D::LocalPlayer2::enabled.load()&&MM3D::Coop::team_enemies.load()&&coop_player2.Actor())
+                player2_aggro.Before(guest,r[4],r[7],coop_player2.Actor(),player2_hearts.Player1Down(),player2_hearts.Player2Down());
+            player2_pickup=player2_aggro.Pickup();
+            if(player2_pickup) {
+                // An item on the ground nearer to player 2: its wallet and hearts for that update.
+                if(MM3D::LocalPlayer2::own_wallet.load()) {
+                    player2_wallet.SetPath(MM3D::LocalPlayer2::WalletPath());
+                    player2_wallet.Begin(guest);
+                }
+                if(MM3D::Coop::team_hearts.load())player2_hearts.BeginPlayer2(guest);
+            }
+            const u32 target=r[2];
+            r[14]=MM3D::Coop::Aggro::BackPC;
+            r[15]=target&~1u;
+            if(target&1)parent.jit->SetCpsr(parent.jit->Cpsr()|0x20u);
+            return;
+        }
+        if(swi==MM3D::Coop::Aggro::BackSVC) {
+            auto& r=parent.jit->Regs();
+            r[2]=r[4]; // displaced MOV r2,r4
+            struct GuestMemory {Memory::MemorySystem& memory;
+                std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}
+                void Write(u32 at,u32 value){memory.Write32(at,value);}} guest{memory};
+            player2_aggro.After(guest);
+            if(player2_pickup) {
+                player2_pickup=false;
+                if(player2_wallet.Active())player2_wallet.End(guest);
+                player2_hearts.End(guest);
+            }
+            return;
+        }
+        if(swi==MM3D::LocalPlayer2::CallSVC) {
+            // Player_Update's BL Player_UpdateCommon (local player 2): the second
+            // Player gets player 2's pad in the buffer the game cleared for it.
+            auto& r=parent.jit->Regs();
+            struct HeartMemory {Memory::MemorySystem& memory;
+                std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}
+                void Write(u32 at,u32 value){memory.Write32(at,value);}} hearts_guest{memory};
+            if(coop_player2.Actor()&&r[0]!=coop_player2.Actor()&&MM3D::LocalPlayer2::enabled.load()) {
+                // Player 1's update (local player 2 present): its A for reviving,
+                // its hearts shadowed, its pad cleared while down.
+                const bool pad_ok=MM3D::Coop::GuestPointer(r[2],MM3D::LocalPlayer2::PadSize);
+                player1_buttons=pad_ok?memory.Read32(r[2]+8):0;
+                if(MM3D::Coop::team_hearts.load())player2_hearts.BeginPlayer1(hearts_guest,true);
+                if(player2_hearts.Player1Down()&&pad_ok)
+                    for(u32 i=0;i<MM3D::LocalPlayer2::PadSize/4;++i)memory.Write32(r[2]+i*4,0);
+            } else if(MM3D::Coop::team_hearts.load()&&player2_hearts.Player1Down()) {
+                player2_hearts.BeginPlayer1(hearts_guest,false); // down, player 2 gone: kept until the timer ends
+            }
+            if(coop_player2.Actor()&&r[0]==coop_player2.Actor()&&MM3D::LocalPlayer2::enabled.load()) {
+                auto in=MM3D::LocalPlayer2::Frame(); // as of the last input update
+                if(player2_hearts.Player2Down()||player1_busy)in={}; // down, or a cutscene/text: no input
+                const u32 keys=in.buttons;
+                const auto words=player2_pad.Build(in.buttons,in.x,in.y);
+                if(MM3D::Coop::team_hearts.load())player2_hearts.BeginPlayer2(hearts_guest);
+                if(MM3D::Coop::GuestPointer(r[2],MM3D::LocalPlayer2::PadSize))
+                    for(u32 i=0;i<words.size();++i)memory.Write32(r[2]+i*4,words[i]);
+                if(MM3D::LocalPlayer2::own_wallet.load()) {
+                    struct GuestMemory {Memory::MemorySystem& memory;
+                        std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}
+                        void Write(u32 at,u32 value){memory.Write32(at,value);}} guest{memory};
+                    player2_wallet.SetPath(MM3D::LocalPlayer2::WalletPath());
+                    if(!player2_wallet.Player2()) {
+                        // The save's item area (items, masks, ..., counts at +1B4) when the wallet starts.
+std::string hex;
+                        for(u32 o=0x178;o<0x1f0;++o)hex+=fmt::format("{:02X}{}",MM3D::Coop::Get(guest,0x7751dc+o,1).value_or(0),(o-0x177)%8?"":" ");
+                        LOG_INFO(Core_ARM11,"Local player 2: save +178..+1EF: {}",hex);
+                    }
+                    player2_wallet.Begin(guest); // its own rupees and counts for this update
+                }
+                static unsigned logged=0;
+                if(logged<3||(keys&&logged<20)) {
+                    ++logged;
+                    LOG_INFO(Core_ARM11,"Local player 2: second Link {:08X} updated with pad {:08X} (buffer {:08X})",r[0],keys,r[2]);
+                }
+            }
+            r[14]=MM3D::LocalPlayer2::CallPC+4;
+            r[15]=MM3D::LocalPlayer2::UpdateCommon;
+            return;
+        }
         if(swi==MM3D::StickControls::PadSVC||swi==MM3D::StickControls::MapSVC) {
             struct GuestMemory {Memory::MemorySystem& memory;
                 std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}
                 void Write(u32 at,u32 value){memory.Write32(at,value);}} guest{memory};
             auto& r=parent.jit->Regs();
+            if(static bool dumped=false;!dumped&&swi==MM3D::StickControls::PadSVC) {
+                // Research aid (local player 2): DEKUI_CODE_DUMP=<file> writes the
+                // patched game code 0x100000-0x900000 once, for offline disassembly.
+                dumped=true;
+                if(const char* path=std::getenv("DEKUI_CODE_DUMP");path&&*path) {
+                    std::vector<u32> words(0x200000);
+                    for(u32 i=0;i<words.size();++i)words[i]=memory.Read32OrNullopt(0x100000+i*4).value_or(0);
+                    if(std::FILE* f=std::fopen(path,"wb")) {
+                        std::fwrite(words.data(),4,words.size(),f);std::fclose(f);
+                        LOG_INFO(Core_ARM11,"Code dump written to {}",path);
+                    }
+                }
+            }
             if(swi==MM3D::StickControls::PadSVC) {
                 // Co-op M3: SpawnActor returns here (LR = PadPC). Hand back its
                 // result, restore the interrupted pad update and run it normally.
@@ -758,19 +1293,69 @@ public:
                     r=coop_call.regs;parent.jit->ExtRegs()=coop_call.ext;
                     parent.jit->SetCpsr(coop_call.cpsr);parent.jit->SetFpscr(coop_call.fpscr);
                     coop_call.active=false;
-                    coop_puppet.Spawned(guest,coop_call.request,result);
-                    LOG_INFO(Core_ARM11,"Co-op puppet: SpawnActor(0x{:X}, param {}) returned {:08X}",
+                    if(coop_call.player2)coop_player2.Spawned(guest,coop_call.request,result);
+                    else coop_puppet.Spawned(guest,coop_call.request,result);
+                    LOG_INFO(Core_ARM11,"Co-op {}: SpawnActor(0x{:X}, param {}) returned {:08X}",
+                             coop_call.player2?"local player 2":"puppet",
                              coop_call.request.id,coop_call.request.param,result);
                 } else {
                     // Co-op M1: read-only player observation, once per game update.
+                    if(MM3D::Lockstep::Network().Wanted()) {
+                        UnshiftView(); // this PC's view, not the game's
+                        // Drawing draws random numbers for what this PC's view shows; the
+                        // game's seed goes back to where drawing began, on both PCs.
+                        if(draw_seed){memory.Write32(MM3D::Lockstep::SeedAddress,*draw_seed);draw_seed.reset();}
+                        SightUpdate();
+                        if(MM3D::Lockstep::Network().TakeResyncDue())LockstepResync();
+                        // Test aid: DEKUI_LOCKSTEP_FORCE_DESYNC=<game update> changes this PC's random
+                        // seed at that game update (the next hash checks differ, the host resyncs).
+                        static const u64 force_at=[]{const char* v=std::getenv("DEKUI_LOCKSTEP_FORCE_DESYNC");return v?std::strtoull(v,nullptr,10):0ull;}();
+                        if(force_at&&hash_frame==force_at) {
+                            memory.Write32(MM3D::Lockstep::SeedAddress,memory.Read32(MM3D::Lockstep::SeedAddress)^0x5a5a5a5a);
+                            LOG_INFO(Core_ARM11,"Lockstep test: random seed changed at update {} (forced desync)",hash_frame);
+                        }
+                    }
+                    if(player2_wallet.Active())player2_wallet.End(guest); // never left swapped
+                    player2_hearts.End(guest);
+                    player2_wallet.Save(MM3D::LocalPlayer2::WalletPath(),++player2_ticks);
+                    if(const auto w=player2_wallet.Player2();w&&MM3D::LocalPlayer2::own_wallet.load())
+                        MM3D::LocalPlayer2::SetWalletText(w->Text());
                     const auto local=MM3D::Coop::Probe(guest);
                     MM3D::Coop::OnGameUpdate(local);
+                    TeamTick(guest,local); // revive, off-screen arrow
+                    // Animated partner: share the local Link (world pose from the renderer)
+                    // and hand the partner's pose to the renderer.
+                    // Local player 2 uses the same clone, posed like Link at the second Link's place.
+                    // Lockstep: player 2 is this game's second Link on both PCs, drawn the same way.
+                    const bool lockstep=MM3D::Lockstep::Network().Wanted();
+                    const bool partner=MM3D::Coop::Active()&&!lockstep;
+                    const bool player2_clone=MM3D::LocalPlayer2::enabled.load()&&coop_player2.Actor()&&!partner;
+                    MM3D::LinkPoseCapture::share=partner||player2_clone;
+                    coop_skeleton.Tick(guest,local,MM3D::LinkPoseCapture::share.load()); // the Player's skeleton in any form
+                    auto world=MM3D::CoopClone::TakeLocal();
+                    if(world&&partner)MM3D::Coop::PublishPose(world->bones,world->frame);
+                    if(player2_clone) {
+                        // Lockstep: the game's own draw of the second Link is turned off at a game
+                        // update on both PCs, not when this PC's renderer hands over a pose.
+                        if(lockstep)coop_player2.HideNative(guest,local);
+                        if(world) {
+                            auto pose=coop_player2.Clone(guest,local,*world);
+                            if(player1_busy)pose.reset(); // cutscene, talking, door: player 2 hidden
+                            MM3D::CoopClone::SetRemote(std::move(pose));
+                        }
+                    } else MM3D::CoopClone::SetRemote(MM3D::Coop::CloneSource(local));
                     coop_progress.Tick(guest,local); // M4: compare / merge story progress
-                    if(auto spawn=coop_puppet.Update(guest,local,MM3D::Coop::RemoteForPuppet())) {
+                    coop_time.Tick(guest,local);     // M5: the host's clock
+                    coop_warp.Tick(guest,local,coop_progress.TakeWarps()); // follow to cutscenes, temples, bosses
+                    coop_enemies.Tick(guest,local,coop_progress.TakeEnemies()); // shared kills and damage
+                    auto spawn=coop_puppet.Update(guest,local,MM3D::Coop::RemoteForPuppet());
+                    bool player2=false;
+                    if(!spawn&&(spawn=coop_player2.Update(guest,local)))player2=true;
+                    if(spawn) {
                         // Call the game's SpawnActor from this game-thread point:
                         // save every register, set up AAPCS (hard-float) arguments,
                         // return to PadPC so this handler resumes the pad update.
-                        coop_call.active=true;coop_call.request=*spawn;
+                        coop_call.active=true;coop_call.player2=player2;coop_call.request=*spawn;coop_call_kernel=0;
                         coop_call.regs=r;coop_call.ext=parent.jit->ExtRegs();
                         coop_call.cpsr=parent.jit->Cpsr();coop_call.fpscr=parent.jit->Fpscr();
                         const u32 sp=(r[13]-16)&~7u;
@@ -847,6 +1432,25 @@ public:
                 parent.jit->ExtRegs(),MM3D::PropDrawDistance::multiplier.load());
             return;
         }
+        if(swi==MM3D::Lockstep::SeedSVC) {
+            // Rand_Seed's "ldr r1, =seed"; the seed it stores next is made from the old one.
+            auto& regs=parent.jit->Regs();
+            const u32 old=memory.Read32(MM3D::Lockstep::SeedAddress);
+            const u32 seed=MM3D::Lockstep::NextSeed(old);
+            static unsigned logged=0;
+            if(logged<20){++logged;LOG_INFO(Core_ARM11,"Lockstep: Rand_Seed({:08X}) from {:08X} becomes {:08X} at update {}",regs[0],regs[14],seed,hash_frame);}
+            regs[0]=seed;
+            regs[1]=MM3D::Lockstep::SeedAddress;
+            return;
+        }
+        if(swi>=MM3D::Lockstep::RandSVC&&swi<MM3D::Lockstep::RandSVC+MM3D::Lockstep::RandHooks.size()) {
+            // Research: the replaced "ldr rN, =seed" of a random number function.
+            auto& regs=parent.jit->Regs();
+            const auto& hook=MM3D::Lockstep::RandHooks[swi-MM3D::Lockstep::RandSVC];
+            regs[hook.reg]=0x656b9c;
+            ++rand_callers[regs[14]|(draw_seed?0x80000000u:0u)];++rand_calls; // top bit: while drawing
+            return;
+        }
         if(swi==MM3D::ActorDrawDistance::SVC) {
             struct GuestMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} guest{memory};
             auto& ext=parent.jit->ExtRegs();
@@ -854,6 +1458,95 @@ public:
                                                MM3D::ActorDrawDistance::multiplier.load());
             ext[0]=MM3D::PropDrawDistance::Apply(guest,parent.jit->Regs()[4],ext[0],
                                               MM3D::PropDrawDistance::multiplier.load());
+            sight_distance=std::bit_cast<float>(ext[0]);sight_extent=std::bit_cast<float>(ext[1]);sight_down=std::bit_cast<float>(ext[2]);
+            return;
+        }
+        if(swi==MM3D::Coop::SecondPlayer::InitSlotSVC) {
+            // Actor_Init's "ldrsb r1, [r4, #30]" (the actor's object slot). The second Player
+            // spawned by our call takes Link's slot, where Link's current form's model is.
+            namespace C=MM3D::Coop;
+            auto& regs=parent.jit->Regs();
+            const u32 actor=regs[4];
+            if(coop_call.active&&coop_call.player2&&memory.Read16(actor)==0) {
+                u32 link=memory.Read32(coop_call.request.game+C::ActorListHeads+C::SecondPlayer::PlayerCategory*C::ActorListStride+4);
+                if(link==actor)link=memory.Read32(actor+C::ActorNext);
+                if(link&&link!=actor&&memory.Read16(link)==0) {
+                    const u8 slot=memory.Read8(link+C::SecondPlayer::ObjectSlot),own=memory.Read8(actor+C::SecondPlayer::ObjectSlot);
+                    if(slot!=own) {
+                        memory.Write8(actor+C::SecondPlayer::ObjectSlot,slot);
+                        LOG_INFO(Core_ARM11,"Local player 2: second Player takes Link's object slot {} (was {})",slot,own);
+                    }
+                }
+            }
+            regs[1]=u32(s32(s8(memory.Read8(actor+C::SecondPlayer::ObjectSlot))));
+            return;
+        }
+        if(swi>=MM3D::Lockstep::SightSVC&&swi<MM3D::Lockstep::SightSVC+MM3D::Lockstep::SightHooks.size()) {
+            auto& regs=parent.jit->Regs();
+            auto& ext=parent.jit->ExtRegs();
+            const bool on=MM3D::Lockstep::Network().ViewsDiffer();
+            const auto rf=[&](u32 a){return std::bit_cast<float>(memory.Read32(a));};
+            if(swi==MM3D::Lockstep::SightSVC) {
+                regs[1]=regs[4]+36; // the replaced add
+                if(!on)return;
+                const u32 matrix=regs[0],game=regs[5];
+                if(matrix!=game+0xc474)return;
+                if(sight_frame!=hash_frame) {
+                    // Once a drawing: the shared view-projection, and player 2's offset.
+                    sight_frame=hash_frame;sight.reset();sight_two=false;
+                    const u32 view=memory.Read32(MM3D::CameraLive::CameraPointer);
+                    if(const auto cam=view?GameCamera(view):std::nullopt)sight=SightFrom(game,cam->first,cam->second,view);
+                    struct G{Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} guest{memory};
+                    const u32 p1=guest.Read(game+MM3D::Coop::Aggro::PlayerHead).value_or(0);
+                    const u32 p2=MM3D::LocalPlayer2::enabled.load()?coop_player2.Actor():0;
+                    const auto pos1=p1?MM3D::Coop::ActorPosition(guest,p1):std::nullopt;
+                    const auto pos2=p2?MM3D::Coop::ActorPosition(guest,p2):std::nullopt;
+                    if(pos1&&pos2) {
+                        for(unsigned i=0;i<3;++i)sight_d[i]=(*pos2)[i]-(*pos1)[i];
+                        sight_two=std::isfinite(sight_d[0]+sight_d[1]+sight_d[2]);
+                    }
+                    if(sight&&++sight_frames<=3) {
+                        float most=0;
+                        for(unsigned i=0;i<16;++i)most=std::max(most,std::abs(sight->vp[i]-rf(matrix+i*4)));
+                        LOG_INFO(Core_ARM11,"Lockstep sight: shared view-projection differs from this PC's picture by {} at most",most);
+                    }
+                }
+                if(!sight)return;
+                for(unsigned i=0;i<16;++i) {
+                    sight_saved[i]=memory.Read32(matrix+i*4);
+                    memory.Write32(matrix+i*4,std::bit_cast<u32>(sight->vp[i]));
+                }
+                sight_swapped=true;
+                return;
+            }
+            if(swi==MM3D::Lockstep::SightSVC+1) {
+                ext[0]=memory.Read32(regs[4]+248); // the replaced vldr
+                if(sight_swapped) {
+                    for(unsigned i=0;i<16;++i)memory.Write32(regs[5]+0xc474+i*4,sight_saved[i]);
+                    sight_swapped=false;
+                }
+                return;
+            }
+            // The in-sight result: an actor out of the shared view but in sight of player 2's
+            // view (the same eye moved by player 2's offset) counts as in sight.
+            u32 result=regs[0]&0xff;
+            if(result&&on&&sight&&sight_two) {
+                const u32 actor=regs[4],game=regs[5];
+                std::array<float,3> p{rf(actor+0xf0),rf(actor+0xf4),rf(actor+0xf8)};
+                float w=rf(actor+0xfc);
+                const auto& m=sight->vp;
+                for(unsigned i=0;i<3;++i)p[i]-=m[i*4]*sight_d[0]+m[i*4+1]*sight_d[1]+m[i*4+2]*sight_d[2];
+                w-=m[12]*sight_d[0]+m[13]*sight_d[1]+m[14]*sight_d[2];
+                if(MM3D::Lockstep::SightTest(sight_distance,sight_extent,sight_down,p,w,memory.Read32(game+0x210),
+                                             rf(game+0x2b4),rf(game+0x2c8))==0) {
+                    result=0;
+                    if(++sight_promoted%2000==1)LOG_INFO(Core_ARM11,"Lockstep sight: {} actors in sight of player 2 only",sight_promoted);
+                }
+            }
+            regs[0]=result;
+            u32 cpsr=parent.jit->Cpsr()&~0xc0000000u; // ands: N and Z from the result, C and V kept
+            if(!result)cpsr|=0x40000000u;
+            parent.jit->SetCpsr(cpsr);
             return;
         }
         if(swi==MM3D::Difficulty::DefenseSVC) {
@@ -1524,6 +2217,13 @@ public:
                 const auto before=guest.Read(regs[13]);
                 form_camera.Radius(guest,regs);
                 arrival_lens.Radius(guest,regs,form_camera);
+                // Local player 2: pull the free camera back while the two Links are apart
+                // (local play only: online, each PC's view follows its own Link).
+                if(const auto radius=guest.Read(regs[13])) {
+                    const float apart=MM3D::Lockstep::Network().Wanted()?0.f:MM3D::LocalPlayer2::apart.load();
+                    const auto out=player2_zoom.Apply(std::bit_cast<float>(*radius),apart);
+                    if(out)guest.Write(regs[13],std::bit_cast<u32>(*out));
+                }
                 if(MM3D::FormCamera::diagnostics.load()) {
                     const auto after=guest.Read(regs[13]);
                     LOG_INFO(Core_ARM11,"Form camera orbit: cam={:08x} native={} applied={} saved={}",
@@ -1600,9 +2300,12 @@ public:
             const u32 native=memory.Read32(parent.jit->Regs()[4]+0x18);
             struct CameraMemory {Memory::MemorySystem& memory;std::optional<u32> Read(u32 at){return memory.Read32OrNullopt(at);}} guest{memory};
             const auto projection=parent.jit->Regs()[4];
-            const float configured=MM3D::CameraLive::ConfiguredFov(guest,projection);
+            float configured=MM3D::CameraLive::ConfiguredFov(guest,projection);
             const auto output=MM3D::CameraLive::ProjectionValue(native,configured);
             parent.jit->ExtRegs()[0]=output;
+            if(!draw_seed&&MM3D::Lockstep::Network().Wanted())draw_seed=memory.Read32(MM3D::Lockstep::SeedAddress);
+            if(guest.Read(MM3D::CameraLive::CameraPointer)==std::optional<u32>(projection))
+                ShiftView(projection); // local player 2: the view between the two Links
             // Manual form capture remains available for all supported forms, including Deku.
             if(MM3D::FormCamera::diagnostics.load()) {
                 const auto ctx=memory.Read32(0x72f5c0);
@@ -1639,6 +2342,16 @@ public:
             return;
         }
 #endif
+        if(coop_call.active&&++coop_call_kernel==2000) {
+            // Co-op: our SpawnActor call is stuck in the game's loader (2000 kernel calls):
+            // log where, from the return addresses on the stack.
+            std::string trail;
+            for(u32 a=parent.jit->Regs()[13];a<coop_call.sp&&a<parent.jit->Regs()[13]+0x2000;a+=4) {
+                const u32 v=memory.Read32(a);
+                if(v>=0x100000&&v<0x61d000)trail+=fmt::format(" {:X}",v);
+            }
+            LOG_WARNING(Core_ARM11,"Co-op spawn call: 2000 kernel calls without returning (SVC 0x{:X} at {:08X}), stack:{}",swi,parent.jit->Regs()[15],trail);
+        }
         svc_context.CallSVC(swi);
     }
 

@@ -29,6 +29,9 @@ inline constexpr std::uint16_t ElegyStatueId = 0x1f;
 inline constexpr U32 ActorFlags = 0x04, ActorVelocity = 0x64, ActorSpeedXZ = 0x70,
                      ActorSpeedY = 0x74, ActorShapeRot = 0xc0, ActorUpdate = 0x140,
                      ActorDraw = 0x144;
+// ActorLists: per category {s32 count; Actor* first; ...} from +0x10, 12 bytes
+// each (the Player list's first actor is GlobalContext+0x20DC); Actor+0x134 next.
+inline constexpr U32 ActorListHeads = 0x20c0, ActorListStride = 0xc, ActorNext = 0x134, ActorCategories = 12;
 
 // Elegy shell index is the Player form; Fierce Deity has no shell, show Human.
 inline std::uint16_t ShellParam(std::uint8_t form) {
@@ -106,7 +109,22 @@ public:
 
 private:
     template <class M> bool Alive(M& m) const {
-        return m.Read(actor) == header && m.Read(actor + ActorUpdate).value_or(0) != 0;
+        return m.Read(actor) == header && m.Read(actor + ActorUpdate).value_or(0) != 0 && Linked(m);
+    }
+
+    // Still in the game's actor list of its category. The game can delete the
+    // shell on its own; its freed memory keeps the old header, and writing the
+    // position into it corrupted the heap (both games froze, the guest looping
+    // on a null list node at 0x1262F4).
+    template <class M> bool Linked(M& m) const {
+        const auto category = (header >> 16) & 0xff;
+        if (category >= ActorCategories) return false;
+        U32 node = m.Read(owner + ActorListHeads + category * ActorListStride + 4).value_or(0);
+        for (unsigned i = 0; i < 1024 && GuestPointer(node, 0x1f8); ++i) {
+            if (node == actor) return true;
+            node = m.Read(node + ActorNext).value_or(0);
+        }
+        return false;
     }
 
     template <class M> void Move(M& m, const PlayerState& remote) {

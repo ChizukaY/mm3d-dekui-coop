@@ -11,9 +11,19 @@
 
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/classic_saving.h"
+#include "mm3d/coop/coop.h"
 #endif
 
 namespace FileSys {
+
+// Co-op: a joining player's game save archive is redirected to the host's copy.
+static std::string Root(const std::string& mount_point) {
+#ifdef ENABLE_MM3D_PRESENTATION
+    return MM3D::Coop::SaveArchiveRoot(mount_point);
+#else
+    return mount_point;
+#endif
+}
 
 class SaveDataDelayGenerator : public DelayGenerator {
 public:
@@ -61,11 +71,11 @@ ResultVal<std::unique_ptr<FileBackend>> SaveDataArchive::OpenFile(const Path& pa
         return ResultUnsupportedOpenFlags;
     }
 
-    const auto full_path = path_parser.BuildHostPath(mount_point);
+    const auto full_path = path_parser.BuildHostPath(Root(mount_point));
 
-    switch (path_parser.GetHostStatus(mount_point)) {
+    switch (path_parser.GetHostStatus(Root(mount_point))) {
     case PathParser::InvalidMountPoint:
-        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
+        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", Root(mount_point));
         return ResultFileNotFound;
     case PathParser::PathNotFound:
         LOG_ERROR(Service_FS, "Path not found {}", full_path);
@@ -109,11 +119,11 @@ Result SaveDataArchive::DeleteFile(const Path& path) const {
         return ResultInvalidPath;
     }
 
-    const auto full_path = path_parser.BuildHostPath(mount_point);
+    const auto full_path = path_parser.BuildHostPath(Root(mount_point));
 
-    switch (path_parser.GetHostStatus(mount_point)) {
+    switch (path_parser.GetHostStatus(Root(mount_point))) {
     case PathParser::InvalidMountPoint:
-        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
+        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", Root(mount_point));
         return ResultFileNotFound;
     case PathParser::PathNotFound:
         LOG_ERROR(Service_FS, "Path not found {}", full_path);
@@ -151,8 +161,8 @@ Result SaveDataArchive::RenameFile(const Path& src_path, const Path& dest_path) 
         return ResultInvalidPath;
     }
 
-    const auto src_path_full = path_parser_src.BuildHostPath(mount_point);
-    const auto dest_path_full = path_parser_dest.BuildHostPath(mount_point);
+    const auto src_path_full = path_parser_src.BuildHostPath(Root(mount_point));
+    const auto dest_path_full = path_parser_dest.BuildHostPath(Root(mount_point));
 
     if (FileUtil::Rename(src_path_full, dest_path_full)) {
         return ResultSuccess;
@@ -203,12 +213,12 @@ static Result DeleteDirectoryHelper(const Path& path, const std::string& mount_p
 }
 
 Result SaveDataArchive::DeleteDirectory(const Path& path) const {
-    return DeleteDirectoryHelper(path, mount_point, FileUtil::DeleteDir);
+    return DeleteDirectoryHelper(path, Root(mount_point), FileUtil::DeleteDir);
 }
 
 Result SaveDataArchive::DeleteDirectoryRecursively(const Path& path) const {
     return DeleteDirectoryHelper(
-        path, mount_point, [](const std::string& p) { return FileUtil::DeleteDirRecursively(p); });
+        path, Root(mount_point), [](const std::string& p) { return FileUtil::DeleteDirRecursively(p); });
 }
 
 Result SaveDataArchive::CreateFile(const FileSys::Path& path, u64 size, u32 attributes) const {
@@ -219,11 +229,11 @@ Result SaveDataArchive::CreateFile(const FileSys::Path& path, u64 size, u32 attr
         return ResultInvalidPath;
     }
 
-    const auto full_path = path_parser.BuildHostPath(mount_point);
+    const auto full_path = path_parser.BuildHostPath(Root(mount_point));
 
-    switch (path_parser.GetHostStatus(mount_point)) {
+    switch (path_parser.GetHostStatus(Root(mount_point))) {
     case PathParser::InvalidMountPoint:
-        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
+        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", Root(mount_point));
         return ResultFileNotFound;
     case PathParser::PathNotFound:
         LOG_ERROR(Service_FS, "Path not found {}", full_path);
@@ -269,11 +279,11 @@ Result SaveDataArchive::CreateDirectory(const Path& path, u32 attributes) const 
         return ResultInvalidPath;
     }
 
-    const auto full_path = path_parser.BuildHostPath(mount_point);
+    const auto full_path = path_parser.BuildHostPath(Root(mount_point));
 
-    switch (path_parser.GetHostStatus(mount_point)) {
+    switch (path_parser.GetHostStatus(Root(mount_point))) {
     case PathParser::InvalidMountPoint:
-        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
+        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", Root(mount_point));
         return ResultFileNotFound;
     case PathParser::PathNotFound:
         LOG_ERROR(Service_FS, "Path not found {}", full_path);
@@ -289,11 +299,11 @@ Result SaveDataArchive::CreateDirectory(const Path& path, u32 attributes) const 
         break; // Expected 'success' case
     }
 
-    if (FileUtil::CreateDir(mount_point + path.AsString())) {
+    if (FileUtil::CreateDir(Root(mount_point) + path.AsString())) {
         return ResultSuccess;
     }
 
-    LOG_CRITICAL(Service_FS, "(unreachable) Unknown error creating {}", mount_point);
+    LOG_CRITICAL(Service_FS, "(unreachable) Unknown error creating {}", Root(mount_point));
     return Result(ErrorDescription::NoData, ErrorModule::FS, ErrorSummary::Canceled,
                   ErrorLevel::Status);
 }
@@ -314,8 +324,8 @@ Result SaveDataArchive::RenameDirectory(const Path& src_path, const Path& dest_p
         return ResultInvalidPath;
     }
 
-    const auto src_path_full = path_parser_src.BuildHostPath(mount_point);
-    const auto dest_path_full = path_parser_dest.BuildHostPath(mount_point);
+    const auto src_path_full = path_parser_src.BuildHostPath(Root(mount_point));
+    const auto dest_path_full = path_parser_dest.BuildHostPath(Root(mount_point));
 
     if (FileUtil::Rename(src_path_full, dest_path_full)) {
         return ResultSuccess;
@@ -335,11 +345,11 @@ ResultVal<std::unique_ptr<DirectoryBackend>> SaveDataArchive::OpenDirectory(cons
         return ResultInvalidPath;
     }
 
-    const auto full_path = path_parser.BuildHostPath(mount_point);
+    const auto full_path = path_parser.BuildHostPath(Root(mount_point));
 
-    switch (path_parser.GetHostStatus(mount_point)) {
+    switch (path_parser.GetHostStatus(Root(mount_point))) {
     case PathParser::InvalidMountPoint:
-        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", mount_point);
+        LOG_CRITICAL(Service_FS, "(unreachable) Invalid mount point {}", Root(mount_point));
         return ResultFileNotFound;
     case PathParser::PathNotFound:
     case PathParser::NotFound:

@@ -39,6 +39,21 @@ struct Replay {
 };
 inline std::mutex mutex;
 inline std::atomic<bool> active{false}, interpolate{false}, interpolate_actors{false};
+// Co-op: keep human Link's latest pose (with binds) for the animated partner.
+inline std::atomic<bool> share{false};
+// Co-op: the local Player's skeleton instance (the Enter candidate), found by
+// the emulator thread in the Player actor (coop_skeleton.h); 0 when unknown.
+// Its pose is shared in every form, not only human Link's.
+inline std::atomic<U32> player_instance{0};
+// Or: a skeleton instance holding the Player actor at +player_back_offset.
+inline std::atomic<U32> player_actor{0}, player_back_offset{0};
+// Local player 2 diagnostics: the skeleton instances drawn lately (any actor).
+inline std::atomic<bool> track_drawn{false};
+inline std::array<std::atomic<U32>,64> drawn{};
+inline std::atomic<unsigned> drawn_next{0};
+// The last human-skeleton instances seen (for that search).
+inline std::array<std::atomic<U32>,4> human_instances{};
+inline std::atomic<unsigned> human_instance_next{0};
 inline std::atomic<unsigned> interpolation_generation{0}, replaced_draws{0}, replaced_bones{0};
 struct LivePose {
     Pose pose;
@@ -46,9 +61,13 @@ struct LivePose {
     U32 model{}; unsigned generation{};
     std::vector<U32> words=std::vector<U32>(BoneWords.begin(),BoneWords.end());
     std::uint64_t signature{};
+    bool player{}; // the local Player's skeleton (player_instance), any form
 };
 inline bool Enabled() { return interpolate.load() || interpolate_actors.load(); }
 inline std::vector<LivePose> live;
+// The last few human poses (the renderer may still draw an older frame).
+inline std::vector<LivePose> shared_live; // under mutex, when share is on
+inline std::vector<LivePose> SharedLive() { std::scoped_lock lock{mutex};return shared_live; }
 inline std::vector<LivePose> ForFrame(std::uint64_t frame) {
     std::scoped_lock lock{mutex};
     std::vector<LivePose> result;
@@ -79,10 +98,11 @@ struct Hook {
     std::vector<U32> words;
     std::vector<bool> received;
     std::uint64_t signature{};
-    bool bind_valid{},human{};
+    bool bind_valid{},human{},player{};
     template<class M> void Enter(M& m,U32 candidate) {
-        current.instance=0;seen=0;bind_valid=false;
-        if((!Recording() && !Enabled()) || !Pointer(candidate,0x28))return;
+        current.instance=0;seen=0;bind_valid=false;player=false;
+        if(track_drawn.load()&&Pointer(candidate,0x28))drawn[drawn_next.fetch_add(1)%drawn.size()]=candidate;
+        if((!Recording() && !Enabled() && !share.load()) || !Pointer(candidate,0x28))return;
         auto wrapper=m.Read(candidate+0xc),out=m.Read(candidate+0x24);
         if(!wrapper||!out||!Pointer(*wrapper,4))return;
         auto data=m.Read(*wrapper);
@@ -101,11 +121,13 @@ struct Hook {
             words[i]=*word;hash(*word);hash(*name);
             if(human && (*word!=BoneWords[i]||*name!=Hashes[i]))human=false;
         }
-        if(!human && !interpolate_actors.load())return;
-        if(human && !Recording() && !interpolate.load())return;
+        player=share.load() && (candidate==player_instance.load() ||
+            (player_actor.load() && m.Read(candidate+player_back_offset.load())==std::optional<U32>(player_actor.load())));
+        if(!human && !player && !interpolate_actors.load())return;
+        if(human && !Recording() && !interpolate.load() && !share.load())return;
         current={};current.bones.resize(*count);current.output=*out;
         model=*data;generation=interpolation_generation.load();
-        if((human && interpolate.load()) || (!human && interpolate_actors.load())) {
+        if((human && (interpolate.load() || share.load())) || (!human && interpolate_actors.load()) || player) {
             using namespace LinkPoseMath;
             std::vector<CameraMidpoint::Matrix> rest(*count);bind.resize(*count);
             for(unsigned i=0;i<*count;++i) {
@@ -126,7 +148,7 @@ struct Hook {
         current.instance=candidate;
     }
     template<class M> void MatrixBuilt(M& m,U32 candidate,unsigned index,std::uint64_t frame) {
-        if((!Recording() && !Enabled()) || !current.instance || candidate!=current.instance || index>=current.bones.size())return;
+        if((!Recording() && !Enabled() && !share.load()) || !current.instance || candidate!=current.instance || index>=current.bones.size())return;
         for(unsigned i=0;i<12;++i) {
             auto word=m.Read(current.output+index*48+i*4);
             if(!word || !std::isfinite(std::bit_cast<float>(*word))) {current.instance=0;return;}
@@ -137,6 +159,11 @@ struct Hook {
         if(!received[index]){received[index]=true;++seen;}
         if(seen==current.bones.size()) {
             std::scoped_lock lock{mutex};
+            if(share.load() && (human || player) && bind_valid) {
+                if(shared_live.size()>=4)shared_live.erase(shared_live.begin());
+                shared_live.push_back(LivePose{current,bind,model,generation,words,signature,player});
+                if(human)human_instances[human_instance_next++%human_instances.size()]=current.instance;
+            }
             if(Enabled() && bind_valid && generation==interpolation_generation.load()) {
                 // Keep a bounded recent window; preserve duplicate instances for ambiguity checks.
                 std::erase_if(live,[&](const auto& p){return p.generation!=generation ||

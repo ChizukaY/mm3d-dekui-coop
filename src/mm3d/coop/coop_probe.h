@@ -12,7 +12,7 @@
 //   Actor+0x00 (u16 id, u8 type, u8 room)   player is id 0, type 2
 //   Actor+0x24 Vec3 pos (float x3), Actor+0x30 Vec3s rot (s16 x3), Actor+0xC2 shape yaw
 //   Player+0x1FF (u8)     active form
-//   CommonData 0x7751D8: +0x0C night, +0x14 day, +0x20 time (u16), +0x26 save form,
+//   CommonData 0x7751D8: +0x0C night, +0x10 extra time speed (s32), +0x14 day, +0x20 time (u16), +0x26 save form,
 //                        +0x13C current health (0x775314)
 #include <bit>
 #include <cmath>
@@ -27,7 +27,7 @@ inline constexpr U32 PlayStateType = 0x0402;
 inline constexpr U32 SceneOffset = 0x148, PauseOffset = 0xaac, PlayerOffset = 0x20dc;
 inline constexpr U32 ActorPos = 0x24, ActorRot = 0x30, ActorFacing = 0xc2, PlayerForm = 0x1ff;
 inline constexpr U32 Common = 0x7751d8;
-inline constexpr U32 Night = Common + 0x0c, Day = Common + 0x14, Time = Common + 0x20;
+inline constexpr U32 Night = Common + 0x0c, TimeSpeed = Common + 0x10, Day = Common + 0x14, Time = Common + 0x20;
 inline constexpr U32 SaveForm = Common + 0x26, Health = 0x775314;
 
 inline bool GuestPointer(U32 p, U32 size = 4) {
@@ -66,6 +66,7 @@ template <class M> PlayerState Probe(M& m) {
     s.day = static_cast<std::uint8_t>(Get(m, Day, 4).value_or(0));
     s.night = Get(m, Night, 1).value_or(0) ? 1 : 0;
     s.time = static_cast<std::uint16_t>(Get(m, Time, 2).value_or(0));
+    s.time_speed = static_cast<std::int8_t>(Get(m, TimeSpeed, 4).value_or(0));
     s.health = static_cast<std::uint16_t>(Get(m, Health, 2).value_or(0));
     s.form = static_cast<std::uint8_t>(Get(m, SaveForm, 1).value_or(0xff));
     const auto game = PlayContext(m);

@@ -11,14 +11,15 @@
 namespace MM3D::SimpleCheats {
 using U32=std::uint32_t;
 enum Action : unsigned { Rupees500, Rupees0, Heal, Hearts20, Magic, Masks, Items,
-    Defense, Gilded, Razor, Songs, Bags, DungeonKeys, RemoveDungeonMap, RemoveDungeonCompass, Owls, Count };
+    Defense, Gilded, Razor, Songs, Bags, DungeonKeys, RemoveDungeonMap, RemoveDungeonCompass, Owls, Ocarina, OcarinaSongs, Count };
 inline constexpr std::array<const char*,Count> Labels{
     "500 rupees", "0 rupees", "Refill hearts", "20 hearts + refill", "Refill magic",
     "All masks", "All items", "Enhanced defense",
     "Mirror Shield + Gilded Sword", "Mirror Shield + Razor Sword",
     "All boss remains and songs", "Largest quiver and bomb bag",
     "All dungeon small keys + boss keys", "Remove current dungeon map", "Remove current dungeon compass",
-    "All owl statues + Song of Soaring"};
+    "All owl statues + Song of Soaring",
+    "Ocarina of Time", "Ocarina + Song of Time + Song of Healing"};
 inline constexpr std::array<const char*,Count> Help{
     "Sets carried rupees to 500.", "Clears carried rupees and pending rupee changes.",
     "Refills health to your current maximum.", "Sets maximum health to 20 hearts and refills it.",
@@ -31,7 +32,9 @@ inline constexpr std::array<const char*,Count> Help{
     "Gives 99 small keys and the boss key for each of the four temples. Preserves maps, compasses and stray fairies.",
     "Removes only this temple's map. Reopen the map screen to refresh it.",
     "Removes only this temple's compass. Reopen the map screen to refresh it.",
-    "Activates the ten owl statues and teaches the Song of Soaring, so you can warp anywhere. Other songs and flags are kept."};
+    "Activates the ten owl statues and teaches the Song of Soaring, so you can warp anywhere. Other songs and flags are kept.",
+    "Puts the Ocarina of Time in its item slot (first slot). Reopen the item screen to refresh it.",
+    "Puts the Ocarina of Time in its item slot and teaches the Song of Time and the Song of Healing. Other songs and flags are kept."};
 struct Ammo {const char* label;U32 count;U32 slot;U32 item;U32 amount;};
 // USA Restoration uses the 0x775xxx save layout, not the supplied v1.1
 // 0x776xxx layout. Inventory IDs and equipment masks match game/common_data.h.
@@ -151,6 +154,12 @@ template<class M> void Apply(M& m,Action action) {
         // statues) and the Song of Soaring quest bit.
         if(auto owls=Get(m,0x775324,2))Set(m,0x775324,*owls|0x3ffu,2);
         if(auto flags=m.Read(0x7753d0))m.Write(0x7753d0,*flags|0x8000u);
+        break;
+    case Ocarina:case OcarinaSongs:
+        // Item slot 0 holds the Ocarina (item id 0, empty 0xFF). Quest bits:
+        // Song of Time 0x1000, Song of Healing 0x2000 (as in the Songs cheat).
+        Set(m,0x775354,0,1);
+        if(action==OcarinaSongs)if(auto flags=m.Read(0x7753d0))m.Write(0x7753d0,*flags|0x3000u);
         break;
     case RemoveDungeonMap:case RemoveDungeonCompass:
         if(const auto dungeon=CurrentDungeon(m)) {

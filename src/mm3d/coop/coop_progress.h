@@ -17,7 +17,9 @@
 //   dungeon map/compass/boss key: OR
 // Ammo, rupees, current health/magic, bottle contents, small keys, time/day
 // and the unidentified event flag arrays stay local.
-//   per-scene chest and collectible flags: OR (not into the scene being played)
+//   per-scene chest, switch, cleared-room and collectible flags: OR (not into the
+//   scene being played); story events (weekEventReg): OR. Only on the same day of
+//   the same cycle; bits a player lost (Song of Time) are not put back.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -49,10 +51,13 @@ inline constexpr std::uint8_t NoItem = 0xff, EmptyBottle = 0x12;
 // grotto rooms 9 then 4) and +1C (0x10); scene 0x1A and 0x63 got +00/+04 bits
 // in the same entries; opening the 20-rupee chest in a grotto set scene 07
 // +10 bit 7. The game writes an entry when the player leaves that scene.
-// Merged: chests and collectibles (OR). Switches and the rest stay local.
+// Merged (OR): chests, both switch words, cleared rooms and collectibles.
+// Visited rooms and the unknown words stay local.
 inline constexpr U32 SceneFlags = 0x24c, SceneStride = 0x20, SceneCount = 120;
-inline constexpr U32 SceneChests = 0x00, SceneCollectibles = 0x10;
-inline constexpr std::array<U32, 2> SceneMerged{SceneChests, SceneCollectibles};
+inline constexpr U32 SceneChests = 0x00, SceneSwitches = 0x04, SceneSwitches2 = 0x08, SceneCleared = 0x0c,
+                     SceneCollectibles = 0x10;
+inline constexpr std::array<U32, 5> SceneMerged{SceneChests, SceneSwitches, SceneSwitches2, SceneCleared,
+                                               SceneCollectibles};
 inline constexpr std::array<const char*, 8> SceneWordNames{
     "chest", "switch", "switch2", "cleared", "collect", "w14", "rooms", "w1C"};
 inline constexpr U32 SceneEntry(U32 scene, U32 word) { return SceneFlags + scene * SceneStride + word; }
@@ -78,6 +83,19 @@ inline void Store(Snapshot& s, U32 at, unsigned size, U32 v) {
     for (unsigned i = 0; i < size; ++i) s[at + i] = (v >> (i * 8)) & 0xff;
 }
 
+// Story event flags: the MM weekEventReg[100] byte array. SaveData follows the
+// N64 SaveInfo order shifted by +0x350 (Restoration names the skulltula
+// counter at 0x1210, N64 skullTokenCount 0xEC0), so weekEventReg (N64 0xEF8)
+// is at 0x1248. Play-test diffs (2026-12-05) changed 0x124E, 0x1258, 0x126A,
+// 0x1287 and 0x128F, all in that range.
+inline constexpr U32 WeekEvents = 0x1248, WeekEventCount = 100;
+// Restoration's SaveData: is_night 0x08, extra_time_speed 0x0C, day 0x10, total_day 0x14.
+inline constexpr U32 Day = 0x10, TotalDay = 0x14;
+// Same day of the same cycle: merging across a Song of Time would bring back
+// what the reset took away.
+inline bool SameCycle(const Snapshot& a, const Snapshot& b) {
+    return Load(a, Day, 4) == Load(b, Day, 4) && Load(a, TotalDay, 4) == Load(b, TotalDay, 4);
+}
 struct Change {
     U32 offset = 0;
     unsigned size = 1;
@@ -153,6 +171,7 @@ inline U32 MaxBits(U32 a, U32 b, unsigned shift, unsigned width) {
 struct Consumed {
     std::array<std::uint8_t, 48> items{};
     std::array<std::array<U32, SceneMerged.size()>, SceneCount> scene_bits{};
+    std::array<std::uint8_t, WeekEventCount> week_bits{};
     std::uint8_t& operator[](std::size_t i) { return items[i]; }
     std::uint8_t operator[](std::size_t i) const { return items[i]; }
 };
@@ -172,6 +191,11 @@ inline void TrackConsumed(Consumed& consumed, const Snapshot& before, const Snap
             auto& lost = consumed.scene_bits[s][k];
             lost = (lost | (old & ~now)) & ~now;
         }
+    for (U32 i = 0; i < WeekEventCount; ++i) {
+        const std::uint8_t old = before[WeekEvents + i], now = after[WeekEvents + i];
+        auto& lost = consumed.week_bits[i];
+        lost = std::uint8_t((lost | (old & ~now)) & ~now);
+    }
 }
 
 // Bits the partner no longer has either (both reset the cycle) may be merged
@@ -180,6 +204,7 @@ inline void ForgetConsumed(Consumed& consumed, const Snapshot& remote) {
     for (U32 s = 0; s < SceneCount; ++s)
         for (std::size_t k = 0; k < SceneMerged.size(); ++k)
             consumed.scene_bits[s][k] &= Load(remote, SceneEntry(s, SceneMerged[k]), 4);
+    for (U32 i = 0; i < WeekEventCount; ++i) consumed.week_bits[i] &= remote[WeekEvents + i];
 }
 
 // Grows `local` with the partner's progress; returns what changed.
@@ -247,8 +272,42 @@ inline std::vector<Change> Merge(Snapshot& local, const Snapshot& remote,
                     fmt::format("scene {:02X} {} flags", s, SceneWordNames[SceneMerged[k] / 4]));
         }
     }
+    for (U32 i = 0; i < WeekEventCount; ++i) {
+        const std::uint8_t mine = local[WeekEvents + i];
+        const std::uint8_t add = remote[WeekEvents + i] & ~mine & ~consumed.week_bits[i];
+        if (add) Set(local, out, WeekEvents + i, 1, mine | add, fmt::format("story event {}", i));
+    }
     return out;
 }
+
+// Item and mask slots the partner changed since `remote_before` (its snapshot
+// at the previous merge): a trade item swapped, a letter handed over, an
+// item used up. The host's game is the reference: the joining player always
+// takes the host's slot; the host takes the joining player's change only when
+// the slot still holds what the joining player had before (no change of the
+// host's own in between). Run before Merge.
+inline std::vector<Change> AdoptSlots(Snapshot& local, const Snapshot& remote, const Snapshot& remote_before,
+                                      bool remote_is_host) {
+    std::vector<Change> out;
+    for (U32 i = 0; i < 48; ++i) {
+        const U32 at = Items + i;
+        const std::uint8_t theirs = remote[at], before = remote_before[at];
+        if (theirs == before || local[at] == theirs) continue;
+        if (remote_is_host || local[at] == before)
+            Detail::Set(local, out, at, 1, theirs,
+                        fmt::format("{} slot {} ({})", i < 24 ? "item" : "mask", i % 24,
+                                    remote_is_host ? "host's" : "partner's change"));
+    }
+    return out;
+}
+
+// Small keys of the four temples: s8 counts, -1 before the first key.
+inline constexpr U32 Temples = 4;
+inline int KeyCount(const Snapshot& s, U32 temple) {
+    const auto v = static_cast<std::int8_t>(s[SmallKeys + temple]);
+    return v < 0 ? 0 : v;
+}
+inline std::int8_t KeyByte(int count) { return static_cast<std::int8_t>(std::clamp(count, 0, 99)); }
 
 // Serialized for the wire: raw bytes (the caller frames them).
 inline std::string_view Bytes(const Snapshot& s) {

@@ -7,7 +7,20 @@
 //   host=127.0.0.1     ; address or join code to connect to (client only)
 //   port=27500
 //   name=Player
-//   puppet=1           ; show the partner as a statue in the same scene
+//   puppet=1           ; show the partner in the same scene
+//   animated_partner=1 ; as an animated Link (else, or when it cannot be drawn, a statue)
+//   follow_partner=1   ; be taken to the partner's story cutscene, temple or boss
+//   sync_enemies=1     ; enemies killed or hurt by one player are for both
+//   local_player2=0    ; experimental: a second Link in this game, on the numeric keypad
+//   local_player2_wallet=1 ; player 2 has its own rupees and item counts
+//   local_player2_hearts=1 ; player 2 has its own hearts; down instead of dead, revive
+//   local_player2_enemies=1 ; enemies fight the nearer Link
+//   local_player2_camera=1 ; the view moves between the two Links
+//   offscreen_arrow=1  ; an arrow on the screen's edge toward the other Link
+//   lockstep=0         ; experimental online play in one game: both PCs run it from power-on,
+//                      ; only pads travel (host = player 1, joining = player 2), see coop_lockstep.h
+//   lockstep_own_view=1 ; lockstep: each PC's view follows its own Link (set on the joining PC);
+//                       ; any desync: the host resyncs the joining PC (coop_resync.h)
 //   sync_progress=0    ; 1 = merge the partner's items/upgrades/quest status
 //   show_status=1      ; 0 = hide the in-game co-op box, keep short notifications
 //   sync_time=0        ; M5 preview: client logs its day/time drift from the host
@@ -30,6 +43,17 @@ struct Config {
     std::uint16_t port = 27500;
     std::string name = "Player";
     bool puppet = true;          // M3: show the partner in the world
+    bool animated_partner = true; // drawn as Link with the partner's pose (statue otherwise)
+    bool follow_partner = true;   // warp to the partner's story cutscene, temple or boss
+    bool sync_enemies = true;     // same enemies in the same room: kills and damage shared
+    bool local_player2 = false;   // experimental: second Link in this game (numeric keypad)
+    bool local_player2_wallet = true; // its own rupees and item counts
+    bool local_player2_hearts = true; // its own hearts, revive
+    bool local_player2_enemies = true; // enemies fight the nearer Link
+    bool local_player2_camera = true;  // the view between the two Links
+    bool offscreen_arrow = true;      // arrow toward the other Link
+    bool lockstep = false;            // online: one game on both PCs, pads exchanged
+    bool lockstep_own_view = true;    // lockstep: each PC's view follows its own Link (resync on drift)
     bool sync_progress = false;  // M4: merge the partner's story progress
     bool show_status = true;     // in-game status box
     bool sync_time = false;      // M5 preview (log only)
@@ -99,6 +123,28 @@ inline Config ParseConfig(const std::string& text) {
             config.sync_progress = Detail::Truthy(value);
         } else if (key == "puppet") {
             config.puppet = Detail::Truthy(value);
+        } else if (key == "animated_partner") {
+            config.animated_partner = Detail::Truthy(value);
+        } else if (key == "follow_partner") {
+            config.follow_partner = Detail::Truthy(value);
+        } else if (key == "sync_enemies") {
+            config.sync_enemies = Detail::Truthy(value);
+        } else if (key == "local_player2") {
+            config.local_player2 = Detail::Truthy(value);
+        } else if (key == "local_player2_wallet") {
+            config.local_player2_wallet = Detail::Truthy(value);
+        } else if (key == "local_player2_hearts") {
+            config.local_player2_hearts = Detail::Truthy(value);
+        } else if (key == "local_player2_enemies") {
+            config.local_player2_enemies = Detail::Truthy(value);
+        } else if (key == "local_player2_camera") {
+            config.local_player2_camera = Detail::Truthy(value);
+        } else if (key == "offscreen_arrow") {
+            config.offscreen_arrow = Detail::Truthy(value);
+        } else if (key == "lockstep") {
+            config.lockstep = Detail::Truthy(value);
+        } else if (key == "lockstep_own_view") {
+            config.lockstep_own_view = Detail::Truthy(value);
         } else if (key == "show_status") {
             config.show_status = Detail::Truthy(value);
         } else if (key == "sync_time") {
@@ -119,6 +165,17 @@ inline std::string FormatConfig(const Config& c) {
         << "port=" << c.port << "\n"
         << "name=" << Detail::CleanName(c.name) << "\n"
         << "puppet=" << (c.puppet ? 1 : 0) << "\n"
+        << "animated_partner=" << (c.animated_partner ? 1 : 0) << "\n"
+        << "follow_partner=" << (c.follow_partner ? 1 : 0) << "\n"
+        << "sync_enemies=" << (c.sync_enemies ? 1 : 0) << "\n"
+        << "local_player2=" << (c.local_player2 ? 1 : 0) << "\n"
+        << "local_player2_wallet=" << (c.local_player2_wallet ? 1 : 0) << "\n"
+        << "local_player2_hearts=" << (c.local_player2_hearts ? 1 : 0) << "\n"
+        << "local_player2_enemies=" << (c.local_player2_enemies ? 1 : 0) << "\n"
+        << "local_player2_camera=" << (c.local_player2_camera ? 1 : 0) << "\n"
+        << "offscreen_arrow=" << (c.offscreen_arrow ? 1 : 0) << "\n"
+        << "lockstep=" << (c.lockstep ? 1 : 0) << "\n"
+        << "lockstep_own_view=" << (c.lockstep_own_view ? 1 : 0) << "\n"
         << "sync_progress=" << (c.sync_progress ? 1 : 0) << "\n"
         << "show_status=" << (c.show_status ? 1 : 0) << "\n"
         << "sync_time=" << (c.sync_time ? 1 : 0) << "\n";

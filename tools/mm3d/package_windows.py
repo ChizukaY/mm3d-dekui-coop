@@ -11,7 +11,7 @@ import zipfile
 from package_deck import ROOT, SCRIPTS
 
 
-def package(bundle, output, python_archive):
+def package(bundle, output, python_archive, launcher=None, release_tag=None):
     verify_layout_policy(ROOT / 'resources/mm3d')
     if output.exists():
         raise ValueError('Refusing to overwrite package')
@@ -47,6 +47,14 @@ def package(bundle, output, python_archive):
         for name in ('CHANGELOG.md', 'CREDITS.md', 'KNOWN_ISSUES.md', 'INSTALL.md'):
             shutil.copy2(ROOT / 'resources/mm3d/release-docs' / name, root / name)
         shutil.copy2(ROOT / 'license.txt', root / 'LICENSE.txt')
+        # The co-op launcher (updates from GitHub releases) and the release it belongs to.
+        if launcher is not None:
+            shutil.copy2(launcher, root / 'DekuiLauncher.exe')
+        if release_tag:
+            (root / 'release-tag.txt').write_text(release_tag + '\n', encoding='utf-8')
+            # What this release installed: the launcher's first update removes what a later release drops.
+            files = sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file())
+            (root / 'release-files.txt').write_text('\n'.join(files + ['release-files.txt']) + '\n', encoding='utf-8')
         for p in (ROOT / 'externals').rglob('*'):
             if p.is_file() and p.name.lower().startswith(('license', 'copying', 'copyright')) and p.stat().st_size < 2_000_000:
                 dest = root / 'licenses' / p.relative_to(ROOT / 'externals')
@@ -66,5 +74,7 @@ if __name__ == '__main__':
     parser.add_argument('bundle', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument("--python-archive", type=Path, required=True)
+    parser.add_argument('--launcher', type=Path, help='DekuiLauncher.exe to ship beside Dekui.exe')
+    parser.add_argument('--release-tag', help='release tag the launcher compares with GitHub (release-tag.txt)')
     args = parser.parse_args()
-    package(args.bundle, args.output, args.python_archive)
+    package(args.bundle, args.output, args.python_archive, args.launcher, args.release_tag)

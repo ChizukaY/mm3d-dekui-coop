@@ -7,6 +7,7 @@
 #include "mm3d/water_model_interpolation.h"
 #include "mm3d/moving_effect_interpolation.h"
 #ifdef ENABLE_MM3D_PRESENTATION
+#include <functional>
 #include <map>
 #include "mm3d/profiles.h"
 #include "mm3d/mirror_projection_interpolation.h"
@@ -173,6 +174,11 @@ private:
     std::optional<MM3D::SongEffectInterpolation::Values> song_overrides;
     MM3D::LinkInterpolation::Overrides link_overrides{};
     std::vector<MM3D::LinkPoseCapture::LivePose> link_poses;
+    std::uint64_t coop_clone_published = ~std::uint64_t{}; // co-op: last local pose frame sent
+    std::uint64_t coop_clone_frame = ~std::uint64_t{};
+    std::vector<MM3D::LinkPoseCapture::LivePose> coop_clone_poses;
+    std::vector<MM3D::LinkInterpolation::BoneCandidates> coop_clone_candidates;
+    std::optional<MM3D::LinkInterpolation::Palette> coop_clone_palette; // this draw's partner copy
     std::optional<u64> link_frame;
     unsigned link_generation{};
     std::optional<MM3D::CameraMidpoint::Matrix> midpoint_projection;
@@ -266,6 +272,13 @@ private:
 
     /// Generic draw function for DrawTriangles and AccelerateDrawBatch
     bool Draw(bool accelerate, bool is_indexed);
+    // Co-op animated partner, kept out of Draw: its locals would enlarge
+    // Draw's already very large stack frame (a startup hang when they did).
+    // draw submits the current batch; draw_vertices submits replayed vertices.
+    [[gnu::noinline]] void CoopCloneNative(bool accelerate, const std::function<bool()>& draw,
+                                           const std::function<bool(std::vector<HardwareVertex>&)>& draw_vertices);
+    [[gnu::noinline]] void CoopCloneMidpoint(bool accelerate, const std::function<bool()>& draw,
+                                             const std::function<bool(std::vector<HardwareVertex>&)>& draw_vertices);
 
     /// Internal implementation for AccelerateDrawBatch
     bool AccelerateDrawBatchInternal(bool is_indexed);

@@ -14,6 +14,9 @@
 #include "core/hle/kernel/shared_page.h"
 #include "core/hle/service/ptm/ptm.h"
 #include "core/movie.h"
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "mm3d/coop/coop.h"
+#endif
 
 SERIALIZE_EXPORT_IMPL(SharedPage::Handler)
 
@@ -36,6 +39,11 @@ static std::chrono::seconds GetInitTime(u64 override_init_time) {
         // Override the clock init time with the one in the movie
         return std::chrono::seconds(override_init_time);
     }
+#ifdef ENABLE_MM3D_PRESENTATION
+    // Online lockstep (coop_lockstep.h): both PCs start their 3DS clock at the same time.
+    if (const auto coop = MM3D::Coop::CurrentConfig(); coop.lockstep && coop.mode != MM3D::Coop::Mode::Off)
+        return std::chrono::seconds(946681277); // Citra's default fixed time
+#endif
 
     switch (Settings::values.init_clock.GetValue()) {
     case Settings::InitClock::SystemTime: {

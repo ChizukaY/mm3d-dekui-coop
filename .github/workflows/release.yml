@@ -1,0 +1,75 @@
+name: Dekui co-op release
+# Pushing a tag like v0.1.0 builds the Windows package and publishes a GitHub Release with
+#   Dekui-coop-<tag>-Windows-x64.zip, its .sha256 and DekuiLauncher.exe.
+# The launcher in every install follows the latest release of this repository.
+on:
+  push:
+    tags: ['v*']
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          fetch-depth: 1
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-multimedia
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-ccache
+      - uses: actions/cache@v5
+        with:
+          path: .ccache-windows
+          key: windows-ucrt-ccache-v1-${{ github.sha }}
+          restore-keys: windows-ucrt-ccache-v1-
+      - name: Build the launcher
+        shell: pwsh
+        run: ./tools/mm3d/launcher/build_launcher.ps1 -Output "$env:GITHUB_WORKSPACE/launcher-out/DekuiLauncher.exe"
+      - name: Configure, build, test and package
+        run: |
+          set -o pipefail
+          bash tools/mm3d/windows/build-ci.sh 2>&1 | tee windows-build.log
+      - name: Release assets
+        run: bash tools/mm3d/windows/release-assets.sh "${{ github.ref_name }}" launcher-out/DekuiLauncher.exe
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Dekui-release-diagnostics-${{ github.ref_name }}
+          path: |
+            windows-build.log
+            build-windows/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          name: Dekui co-op ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            release/Dekui-coop-${{ github.ref_name }}-Windows-x64.zip
+            release/Dekui-coop-${{ github.ref_name }}-Windows-x64.zip.sha256
+            release/DekuiLauncher.exe

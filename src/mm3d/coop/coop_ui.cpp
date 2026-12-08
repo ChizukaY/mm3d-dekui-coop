@@ -190,12 +190,100 @@ void DrawSettingsTab() {
         Help("Stops co-op. Your game keeps running.");
     }
 
-    ImGui::Separator();
-    Option("Show partner in the world", &Config::puppet,
-           "Your partner appears as a statue of their current form when you are in the same scene.");
-    Option("Share story progress", &Config::sync_progress,
-           "Items, masks, upgrades, songs and heart pieces one of you gets are given to the other.\n"
-           "Your saves are backed up to user/coop/ before the first change.");
+    // Joining player: always on the host's save.
+    if (const auto save = HostSave(); save.joining || save.active) {
+        ImGui::Separator();
+        if (save.blocked) {
+            ImGui::TextColored({1.f, 0.8f, 0.35f, 1.f}, "Return to the title screen to play on the host's save.");
+            ImGui::TextWrapped("The file loaded now is your own: your partner and shared progress appear once "
+                               "you load the host's file.");
+            if (save.waiting && ImGui::Button("Use the host's save now")) ApplyHostSaveNow();
+        } else if (save.active && save.joining) {
+            ImGui::TextColored({0.55f, 0.9f, 0.55f, 1.f}, "Playing on the host's save");
+            if (save.text.empty())
+                ImGui::TextWrapped("Receiving the host's save...");
+            else
+                ImGui::TextWrapped("%s. Saving in game writes to the co-op copy (user/coop/host-save/); "
+                                   "your own save is untouched.",
+                                   save.text.c_str());
+            if (save.waiting)
+                ImGui::TextColored({1.f, 0.8f, 0.35f, 1.f}, "A newer save from the host is installed at the title screen.");
+        } else if (save.active) {
+            ImGui::TextColored({1.f, 0.8f, 0.35f, 1.f},
+                               "Co-op is off: return to the title screen to get your own save back.");
+        }
+        Help("When you join, you always play on the host's save. Your own save is never changed and comes "
+             "back when co-op is off, at the title screen.");
+    }
+
+    ImGui::Separator();    Option("Show partner in the world", &Config::puppet,
+           "Your partner appears when you are both in the same scene.");
+    if (live.puppet)
+        Option("Animated partner (Link)", &Config::animated_partner,
+               "Your partner is drawn as Link with their real movements (both in human form, and your own Link "
+               "on screen). Otherwise, or when that is not possible, a statue of their form stands in.");
+    Option("Follow your partner (cutscenes, temples, bosses)", &Config::follow_partner,
+           "When your partner enters a temple or a boss lair, or arrives somewhere a story cutscene plays, you are "
+           "taken to the same entrance after a 3 second notice. Not during a cutscene, a conversation or a pause.");
+    Option("Share enemies (kills and damage)", &Config::sync_enemies,
+           "In the same room, an enemy your partner kills disappears in your game too (its drop stays in theirs), "
+           "and damage dealt by either of you lowers the enemy's and the boss's health in both games.");
+    Option("Local player 2 (experimental)", &Config::local_player2,
+           "A second Link in your own game. Player 1 plays on the keyboard, player 2 on the first connected "
+           "controller (without one, on the numeric keypad: 8 5 4 6 move, Enter A, 0 B, 9 X, 7 Y, + R, / L, "
+           "1 ZL, 3 ZR, - Start, * Select). The camera follows player 1. A line at the top left says what the "
+           "second Link is doing. Experimental: the game may crash; turn it off if it does.");
+    if (live.local_player2)
+        Option("Player 2 has its own rupees and item counts", &Config::local_player2_wallet,
+               "Items, masks, songs and upgrades stay shared (one save). Rupees, arrows, bombs, bombchus, sticks, "
+               "nuts, beans and powder kegs are player 2's own: it starts with a copy of yours. "
+               "Kept in user/coop/p2_wallet.txt. Rupees and ammo on the ground nearer to player 2 are player 2's.");
+    if (live.local_player2) {
+        Option("Own hearts and revive", &Config::local_player2_hearts,
+               "Player 2 has hearts of its own (a copy of yours at first). At 0 hearts a player goes down instead "
+               "of dying: the other one has 10 seconds to come close and hold A for 2 seconds to bring them back "
+               "with 3 hearts. Player 2 left down comes back next to player 1; player 1 left down, or both down, "
+               "is a normal game over.");
+        Option("Enemies fight the nearer Link", &Config::local_player2_enemies,
+               "Enemies and bosses go after whichever Link is nearer, and can hurt player 2. Rupees, hearts and "
+               "ammo on the ground nearer to player 2 go to player 2.");
+        Option("Camera between the two Links", &Config::local_player2_camera,
+               "The view looks between the two Links and pulls back as you part. Player 2 holds Select for 1 second "
+               "to join player 1 (player 2: its controller's Select, or * on the keypad); player 1 presses C on the "
+               "keyboard to join player 2. Player 2 is hidden and still during cutscenes, conversations and doors.");
+    }
+    Option("Play in one game (lockstep, experimental)", &Config::lockstep,
+           "Instead of two games side by side, both PCs run the same game: the host is player 1, the joining "
+           "player is player 2 (local player 2 turns on). Only the pads travel, so both see the full game with "
+           "sound at full quality. Both need the same Dekui build, game, settings and save (the joining player "
+           "gets the host's save when connecting). Turn it on on both PCs, then restart Dekui on both: the game "
+           "waits at power-on (up to 2 minutes) until the partner is connected. A pad is used 8 input updates "
+           "(about 34 ms) after it is pressed; a slow connection slows both games. The co-op box says whether "
+           "the two games are still identical (checked every second).");
+    Option("Lockstep: each PC's view follows its own Link", &Config::lockstep_own_view,
+           "In lockstep the game's camera follows player 1 (the host's Link). With this on, the joining PC's "
+           "picture is that camera carried over to player 2, same direction; the host's view stays on player 1. "
+           "What the game reads from the picture is made from its own camera on both PCs, and an actor in sight "
+           "of either Link counts as in sight on both, so the games stay identical. If they ever differ, the "
+           "hash checks see it and the host sends the joining PC the game memory that differs (a pause of about "
+           "0.1 s on both PCs; the co-op box counts the resyncs). Off on the joining PC: both PCs show the "
+           "host's view.");
+    Option("Arrow toward the other Link when off screen", &Config::offscreen_arrow,
+           "A blue arrow on the edge of the screen, with the distance, points to player 2 (or your online "
+           "partner) when the camera cannot see them.");
+    if (const auto host = HostSyncProgress(); host && live.mode == Mode::Client) {
+        bool shared = *host;
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("Share story progress (set by the host)##sync", &shared);
+        ImGui::EndDisabled();
+        Help("The host decides this for both players. Ask the host to change it in their Co-op page.");
+    } else {
+        Option(live.mode == Mode::Host ? "Share story progress (both players)" : "Share story progress",
+               &Config::sync_progress,
+               "Items, masks, upgrades, songs, heart pieces, opened chests and collected pieces one of you "
+               "gets are given to the other. When you host, this choice applies to both players.\n"
+               "Your saves are backed up to user/coop/ before the first change.");
+    }
     Option("Show co-op status box", &Config::show_status,
            "The small box in the bottom-left corner. Short notifications still appear when hidden.");
     Option("Compare clocks with host (preview)", &Config::sync_time,

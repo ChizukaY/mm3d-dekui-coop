@@ -106,6 +106,9 @@ if(TARGET dynarmic)
     target_link_libraries(mm3d_camera_writer_jit_tests PRIVATE dynarmic)
     add_test(NAME mm3d_camera_writer_jit COMMAND mm3d_camera_writer_jit_tests)
     set_tests_properties(mm3d_camera_writer_jit PROPERTIES TIMEOUT 15)
+    # Research aid (not shipped): disassembles a DEKUI_CODE_DUMP file.
+    add_executable(mm3d_code_disasm ${PROJECT_SOURCE_DIR}/tools/mm3d/code_disasm.cpp)
+    target_link_libraries(mm3d_code_disasm PRIVATE dynarmic)
 endif()
 
 add_executable(mm3d_camera_live_tests camera_live_tests.cpp)

@@ -27,6 +27,7 @@
 #include "mm3d/texture_picker.h"
 #include "mm3d/diagnostics.h"
 #include "mm3d/input_latency.h"
+#include "mm3d/local_player2.h"
 #include "mm3d/player_settings.h"
 #include "core/hle/service/cfg/cfg.h"
 #endif
@@ -592,6 +593,10 @@ void GRenderWindow::keyPressEvent(QKeyEvent* event) {
 #endif
 #ifdef ENABLE_MM3D_PRESENTATION
     if(!event->isAutoRepeat()) MM3D::InputLatency::Key(event->key(),true);
+    if(MM3D::LocalPlayer2::Key(event->key(),event->modifiers()&Qt::KeypadModifier,true)) {
+        event->accept();
+        return;
+    }
 #endif
     InputCommon::GetKeyboard()->PressKey(event->key());
 }
@@ -609,6 +614,10 @@ void GRenderWindow::keyReleaseEvent(QKeyEvent* event) {
 #endif
 #ifdef ENABLE_MM3D_PRESENTATION
     if(!event->isAutoRepeat()) MM3D::InputLatency::Key(event->key(),false);
+    if(MM3D::LocalPlayer2::Key(event->key(),event->modifiers()&Qt::KeypadModifier,false)) {
+        event->accept();
+        return;
+    }
 #endif
     InputCommon::GetKeyboard()->ReleaseKey(event->key());
 }

@@ -10,6 +10,9 @@
 #include <vector>
 #include "mm3d/coop/coop.h"
 #include "mm3d/coop/coop_ui.h"
+#include "mm3d/controller_hidapi.h"
+#include "mm3d/local_player2.h"
+#include "mm3d/coop/coop_team.h"
 #include "common/settings.h"
 #include <QDir>
 #include <QUuid>
@@ -663,6 +666,43 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         ImGui::TextUnformatted(coop.c_str());ImGui::End();
     }
     Coop::DrawToasts(float(width),float(height));
+    if(LocalPlayer2::enabled.load()) {
+        // Local player 2 (experimental): one line, top-left.
+        const auto text=LocalPlayer2::Status();
+        auto* draw=ImGui::GetForegroundDrawList();
+        const float scale=std::clamp(float(height)/720.f,.8f,3.f),font=16.f*scale,pad=6.f*scale;
+        const auto size=ImGui::GetFont()->CalcTextSizeA(font,FLT_MAX,0,text.c_str());
+        const ImVec2 at{8.f*scale+pad,8.f*scale+pad};
+        draw->AddRectFilled({at.x-pad,at.y-pad},{at.x+size.x+pad,at.y+size.y+pad},IM_COL32(0,0,0,170),4.f*scale);
+        draw->AddText(ImGui::GetFont(),font,at,IM_COL32(255,230,120,255),text.c_str());
+    }
+    if(Coop::arrow_shown.load()) {
+        // The other Link is off screen: an arrow on the edge pointing at it.
+        // x, y in half-heights of the view: on screen when within the window's aspect.
+        const float aspect=height>0?float(width)/float(height):1.f;
+        float dx=Coop::arrow_x.load()/aspect,dy=-Coop::arrow_y.load();
+        const bool on_screen=Coop::arrow_front.load()&&std::abs(dx)<.95f&&std::abs(dy)<.95f;
+        const float len=std::sqrt(dx*dx+dy*dy);
+        if(!on_screen&&std::isfinite(len)&&len>1e-4f) {
+            dx/=len;dy/=len;
+            const float scale=std::clamp(float(height)/720.f,.8f,3.f),margin=40.f*scale,size=22.f*scale;
+            const float cx=float(width)*.5f,cy=float(height)*.5f;
+            const float k=std::min((cx-margin)/std::max(std::abs(dx),1e-4f),(cy-margin)/std::max(std::abs(dy),1e-4f));
+            const ImVec2 tip{cx+dx*k,cy+dy*k};
+            const ImVec2 back{tip.x-dx*size*1.6f,tip.y-dy*size*1.6f};
+            const ImVec2 l{back.x-dy*size*.8f,back.y+dx*size*.8f},r{back.x+dy*size*.8f,back.y-dx*size*.8f};
+            auto* draw=ImGui::GetForegroundDrawList();
+            draw->AddTriangleFilled(tip,l,r,IM_COL32(80,170,255,230));
+            draw->AddTriangle(tip,l,r,IM_COL32(0,0,0,220),2.f*scale);
+            char label[24];
+            std::snprintf(label,sizeof(label),"P2 %.0f m",Coop::arrow_distance.load()/100.f);
+            const float font=15.f*scale;
+            const auto ts=ImGui::GetFont()->CalcTextSizeA(font,FLT_MAX,0,label);
+            const ImVec2 lp{back.x-dx*ts.x*.6f-ts.x*.5f,back.y-dy*ts.y*1.2f-ts.y*.5f};
+            draw->AddRectFilled({lp.x-3,lp.y-2},{lp.x+ts.x+3,lp.y+ts.y+2},IM_COL32(0,0,0,150),3.f);
+            draw->AddText(ImGui::GetFont(),font,lp,IM_COL32(170,215,255,255),label);
+        }
+    }
     {
         // Fast-forward: raise the emulation speed limit while Tab is held or
         // the F1 toggle is on. Only this thread writes the temporary limit.
@@ -1022,6 +1062,15 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 state.status=state.settings.Save(state.directory+"presentation.json")?"HUD settings saved":"HUD settings save FAILED";
             }
         };
+        const auto hidapi_control=[&]() {
+#ifdef _WIN32
+            static bool hidapi=MM3D::ControllerHidapi::Enabled();
+            const bool before=hidapi;
+            if(ImGui::Checkbox("Enhanced controller support (HIDAPI)",&hidapi) && hidapi!=before)
+                MM3D::ControllerHidapi::SetEnabled(hidapi);
+            help_text("PlayStation and Switch controller features (gyro, light bar) through SDL HIDAPI. Off by default: on some PCs its device scan stops Dekui from opening. Applies the next time Dekui starts.");
+#endif
+        };
         const auto text_controls=[&]() {
             if(ImGui::Checkbox("Use stick-click controls",&state.settings.stick_click_controls)) {
                 StickControls::Configure(state.settings.stick_click_controls);
@@ -1190,6 +1239,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 if(i==Masks)ImGui::SeparatorText("Inventory and gear");
                 if(i==DungeonKeys)ImGui::SeparatorText("Dungeon inventory");
                 if(i==Owls)ImGui::SeparatorText("Travel");
+                if(i==Ocarina)ImGui::SeparatorText("Ocarina");
                 const bool current_dungeon=i==RemoveDungeonMap||i==RemoveDungeonCompass;
                 ImGui::BeginDisabled(current_dungeon&&!dungeon_ready.load());
                 if(ImGui::Button(Labels[i]))Queue(Action(i));
@@ -1367,6 +1417,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
 #ifndef __ANDROID__
                 if(ImGui::Button("Fullscreen shortcut..."))PlayerSettings::fullscreen_shortcut.store(true);
                 if(ImGui::Button("Custom textures shortcut..."))PlayerSettings::textures_shortcut.store(true);
+                hidapi_control();
 #endif
                 help_text(state.settings.stick_click_controls?"Click the left stick during gameplay to hide or show the minimap. Game touchscreen input is disabled.":"Hold ZR and press SELECT during gameplay to hide or show the minimap. Game touchscreen input is disabled.");
                 ImGui::EndTabItem();
@@ -1529,6 +1580,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
 #ifndef __ANDROID__
                 if(ImGui::Button("Fullscreen shortcut..."))PlayerSettings::fullscreen_shortcut.store(true);
                 if(ImGui::Button("Custom textures shortcut..."))PlayerSettings::textures_shortcut.store(true);
+                hidapi_control();
 #endif
             ImGui::EndTabItem();
         }

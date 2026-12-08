@@ -390,6 +390,10 @@ private:
         buttons;
 #ifdef ENABLE_MM3D_PRESENTATION
     std::array<std::unique_ptr<Input::ButtonDevice>,2> stick_clicks;
+    // Local player 2's controller (mm3d/local_player2.h).
+    std::array<std::unique_ptr<Input::ButtonDevice>,10> player2_buttons;
+    std::unique_ptr<Input::AnalogDevice> player2_stick;
+    unsigned player2_generation=~0u;
 #endif
     std::unique_ptr<Input::AnalogDevice> circle_pad;
     std::unique_ptr<Input::MotionDevice> motion_device;

@@ -55,6 +55,8 @@ repo/
 
 # GitHub Actions generated files
 .ccache/
+.ccache-windows/
+/release/
 node_modules/
 VULKAN_SDK/
 

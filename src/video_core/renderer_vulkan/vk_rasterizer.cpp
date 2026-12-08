@@ -1,3 +1,4 @@
+#include "mm3d/coop/coop_clone.h"
 #include "mm3d/cursor_interpolation.h"
 #include "mm3d/effect_capture.h"
 // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
@@ -747,6 +748,134 @@ void RasterizerVulkan::DrawTriangles() {
     pipeline_cache.UseTrivialGeometryShader();
 
     Draw(false, false);
+}
+
+// Co-op animated partner (mm3d/coop/coop_clone.h): a draw of the local Link's
+// skinned model is submitted again with the partner's pose. The palette slots
+// hold view-space bone (x bind) matrices; the copy uses inverse(camera) x
+// partner world bone (x the same bind). The palette is kept for the 60 FPS
+// in-between frame of the same draw (CoopCloneMidpoint).
+void RasterizerVulkan::CoopCloneNative(bool accelerate, const std::function<bool()>& draw,
+                                       const std::function<bool(std::vector<HardwareVertex>&)>& draw_vertices) {
+#ifdef ENABLE_MM3D_PRESENTATION
+    using namespace MM3D::LinkPoseMath;
+    const auto frame=MM3D::guest_frames.load();
+    if(coop_clone_frame!=frame) {
+        coop_clone_frame=frame;coop_clone_poses=MM3D::LinkPoseCapture::SharedLive();
+        std::erase_if(coop_clone_poses,[&](const auto& p) {
+            return !(p.player || MM3D::LinkInterpolation::HumanSkeleton(p)) || p.pose.frame>frame || frame-p.pose.frame>3;
+        });
+        // Once the Player's own skeleton is known (any form), only it is Link.
+        if(std::any_of(coop_clone_poses.begin(),coop_clone_poses.end(),[](const auto& p){return p.player;}))
+            std::erase_if(coop_clone_poses,[](const auto& p){return !p.player;});
+        coop_clone_candidates.resize(coop_clone_poses.size());
+        for(std::size_t i=0;i<coop_clone_poses.size();++i)coop_clone_candidates[i].Prepare(coop_clone_poses[i]);
+    }
+    if(coop_clone_poses.empty())return;
+    MM3D::LinkInterpolation::Palette palette;
+    for(unsigned slot=0;slot<10;++slot) {
+        palette[slot]=Identity();
+        for(unsigned i=0;i<12;++i)
+            palette[slot][i/4][i%4]=pica.vs_setup.uniforms.f[20+slot*3+i/4][i%4].ToFloat32();
+    }
+    Matrix camera=Identity();
+    for(unsigned r=0;r<3;++r)for(unsigned c=0;c<4;++c)
+        camera[r][c]=pica.vs_setup.uniforms.f[70+r][c].ToFloat32();
+    // Newest pose whose bones this draw uses (quick bounds check first).
+    const MM3D::LinkPoseCapture::LivePose* shared=nullptr;
+    std::optional<MM3D::LinkInterpolation::Match> first;
+    for(std::size_t i=coop_clone_poses.size();i-- > 0 && !first;)
+        if((first=coop_clone_candidates[i].Identify(palette[0])))shared=&coop_clone_poses[i];
+    if(!first || !shared || !Rigid(camera))return;
+    if(coop_clone_published!=shared->pose.frame) {
+        // The local Link in world space, sent to the partner.
+        coop_clone_published=shared->pose.frame;
+        MM3D::CoopClone::WorldPose world{shared->pose.frame,{}};
+        for(const auto& bone:shared->pose.bones)
+            world.bones.push_back(Flatten(Multiply(camera,Expand(bone))));
+        MM3D::CoopClone::SetLocal(std::move(world));
+    }
+    const auto remote=MM3D::CoopClone::Remote();
+    if(!remote || remote->bones.size()!=shared->pose.bones.size())return;
+    const auto view=InverseRigid(camera);
+    const auto partner=[&](unsigned bone,bool skin) {
+        auto m=Multiply(view,Expand(remote->bones[bone]));
+        return skin?Multiply(m,Expand(shared->bind[bone])):m;
+    };
+    MM3D::LinkInterpolation::Palette clone{};
+    clone[0]=partner(first->bone,first->skin);
+    const auto inverse_first=Inverse(palette[0]);
+    for(unsigned slot=1;slot<10;++slot) {
+        if(const auto match=MM3D::LinkInterpolation::Identify(palette[slot],*shared))
+            clone[slot]=partner(match->bone,match->skin);
+        else if(inverse_first) // unrelated slot: keep its offset from slot 0
+            clone[slot]=Multiply(Multiply(clone[0],*inverse_first),palette[slot]);
+        else clone[slot]=palette[slot];
+    }
+    auto clone_uniforms=pica.vs_setup.uniforms;
+    for(unsigned slot=0;slot<10;++slot)for(unsigned i=0;i<12;++i) {
+        const float value=float(clone[slot][i/4][i%4]);
+        if(!std::isfinite(value))return;
+        clone_uniforms.f[20+slot*3+i/4][i%4]=Pica::f24::FromFloat32(value);
+    }
+    coop_clone_palette=clone;
+    bool drawn=false;
+    if(accelerate) {
+        const auto native_uniforms=pica.vs_setup.uniforms;
+        pica.vs_setup.uniforms=clone_uniforms;pica.vs_setup.uniforms_dirty=true;
+        UploadUniforms(true);
+        drawn=draw();
+        pica.vs_setup.uniforms=native_uniforms;pica.vs_setup.uniforms_dirty=true;
+        UploadUniforms(true);
+    } else {
+        std::vector<HardwareVertex> vertices;
+        vertices.reserve(vertex_batch.size());
+        if(pica.ReplayCpuVertices(clone_uniforms,[&](const auto& a,const auto& b,const auto& c) {
+               AppendTriangle(vertices,a,b,c);
+           }) && !vertices.empty())
+            drawn=draw_vertices(vertices);
+    }
+    if(drawn) {
+        ++MM3D::CoopClone::draws;
+        MM3D::CoopClone::drawn_ms=MM3D::CoopClone::NowMs();
+    }
+#endif
+}
+
+// The same copy inside the 60 FPS in-between layer: the palette from
+// CoopCloneNative under the midpoint projection.
+void RasterizerVulkan::CoopCloneMidpoint(bool accelerate, const std::function<bool()>& draw,
+                                         const std::function<bool(std::vector<HardwareVertex>&)>& draw_vertices) {
+#ifdef ENABLE_MM3D_PRESENTATION
+    if(!coop_clone_palette || !midpoint_projection)return;
+    const auto& clone=*coop_clone_palette;
+    bool drawn=false;
+    if(accelerate) {
+        const auto saved_overrides=link_overrides;
+        const auto saved_gpu=gpu_midpoint_uniforms;
+        for(unsigned slot=0;slot<10;++slot)link_overrides[slot]=clone[slot];
+        if(gpu_midpoint_uniforms)
+            for(unsigned slot=0;slot<10;++slot)for(unsigned i=0;i<12;++i)
+                (*gpu_midpoint_uniforms)[20+slot*3+i/4][i%4]=float(clone[slot][i/4][i%4]);
+        pica.vs_setup.uniforms_dirty=true;UploadUniforms(true);
+        drawn=draw();
+        link_overrides=saved_overrides;gpu_midpoint_uniforms=saved_gpu;
+        pica.vs_setup.uniforms_dirty=true;UploadUniforms(true);
+    } else {
+        auto clone_uniforms=pica.vs_setup.uniforms;
+        for(unsigned r=0;r<4;++r)for(unsigned c=0;c<4;++c)
+            clone_uniforms.f[r][c]=Pica::f24::FromFloat32(float((*midpoint_projection)[r][c]));
+        for(unsigned slot=0;slot<10;++slot)for(unsigned i=0;i<12;++i)
+            clone_uniforms.f[20+slot*3+i/4][i%4]=Pica::f24::FromFloat32(float(clone[slot][i/4][i%4]));
+        std::vector<HardwareVertex> vertices;
+        vertices.reserve(vertex_batch.size());
+        if(pica.ReplayCpuVertices(clone_uniforms,[&](const auto& a,const auto& b,const auto& c) {
+               AppendTriangle(vertices,a,b,c);
+           }) && !vertices.empty())
+            drawn=draw_vertices(vertices);
+    }
+    if(drawn)++MM3D::CoopClone::midpoint_draws;
+#endif
 }
 
 bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
@@ -1504,6 +1633,37 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     const bool succeeded = draw_batch();
     native_draw_scope.End();
 
+#ifdef ENABLE_MM3D_PRESENTATION
+    // Co-op animated partner (mm3d/coop/coop_clone.h): a draw of the local
+    // Link's skinned model is submitted again with the partner's pose. The
+    // palette slots hold view-space bone (x bind) matrices; the copy uses
+    // inverse(camera) x partner world bone (x the same bind).
+    coop_clone_palette.reset();
+    // Replayed clone vertices: through the CPU interpolation draw or the plain batch.
+    const auto coop_draw_vertices=[&](std::vector<HardwareVertex>& vertices)->bool {
+        if(cpu_interpolation) {
+            const auto saved=midpoint_cpu_draw;const bool used=use_midpoint_cpu_draw;
+            midpoint_cpu_draw=upload_cpu_draw(vertices);use_midpoint_cpu_draw=true;
+            const bool ok=draw_batch();
+            midpoint_cpu_draw=saved;use_midpoint_cpu_draw=used;
+            return ok;
+        }
+        std::swap(vertex_batch,vertices);
+        const bool ok=draw_batch();
+        std::swap(vertex_batch,vertices);
+        return ok;
+    };
+    if(succeeded && MM3D::LinkPoseCapture::share.load() && !shadow_rendering && using_color_fb &&
+       MM3D::Widescreen::IsTopViewport(wide_viewport.GetWidth(),wide_viewport.GetHeight()) &&
+       pica.vs_setup.GetProgramCodeHash()==0x89b1ab98da3d9241ULL &&
+       pica.vs_setup.GetSwizzleDataHash()==0x6f0b398b1fc186a9ULL &&
+       (accelerate || pica.CanReplayCpuVertices())) {
+        CoopCloneNative(accelerate,
+            [&]{renderpass_cache.BeginRendering(framebuffer,draw_rect);return draw_batch();},
+            [&](std::vector<HardwareVertex>& vertices){
+                renderpass_cache.BeginRendering(framebuffer,draw_rect);return coop_draw_vertices(vertices);});
+    }
+#endif
 #ifdef ENABLE_MM3D_PRESENTATION
     const bool midpoint_title_logo=[&] {
         if(!MM3D::CameraMidpoint::enabled.load() ||
@@ -2508,6 +2668,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                         const auto current=midpoint_cpu_draw;midpoint_cpu_draw=particle_previous_cpu_draw;
                         draw_batch();midpoint_cpu_draw=current;
                     }
+                    // Co-op animated partner on the interpolated frame too: the
+                    // clone palette is in this draw's view space, which the
+                    // midpoint projection maps like the local Link's bones.
+                    if(coop_clone_palette && midpoint_projection)
+                        CoopCloneMidpoint(accelerate,[&]{return draw_batch();},coop_draw_vertices);
                     binding_offsets=native_bindings;
                     layer->x=viewport.x;layer->y=viewport.y;
                     layer->viewport_width=viewport.width;layer->viewport_height=viewport.height;

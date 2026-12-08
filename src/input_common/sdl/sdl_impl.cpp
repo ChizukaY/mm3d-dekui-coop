@@ -22,6 +22,7 @@
 #include "common/threadsafe_queue.h"
 #include "core/frontend/input.h"
 #include "input_common/sdl/sdl_impl.h"
+#include "mm3d/controller_hidapi.h"
 
 // These structures are not actually defined in the headers, so we need to define them here to use
 // them.
@@ -817,6 +818,12 @@ SDLState::SDLState() {
     RegisterFactory<TouchDevice>("sdl", std::make_shared<SDLTouchFactory>(*this));
     // If the frontend is going to manage the event loop, then we dont start one here
     start_thread = !SDL_WasInit(SDL_INIT_GAMECONTROLLER);
+    // Dekui: no HIDAPI device scan on Windows unless enabled (it can block startup).
+    // Only before SDL starts: changing it later re-enumerates the controllers.
+    if (const char* hidapi = MM3D::ControllerHidapi::HintValue(); start_thread && *hidapi) {
+        SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, hidapi);
+        LOG_INFO(Input, "SDL HIDAPI controller drivers off (F1 > Controls > Enhanced controller support)");
+    }
     if (start_thread && SDL_Init(SDL_INIT_GAMECONTROLLER) < 0) {
         LOG_CRITICAL(Input, "SDL_Init(SDL_INIT_GAMECONTROLLER) failed with: {}", SDL_GetError());
         return;
