@@ -12,6 +12,9 @@ qui garde un dossier Dekui à jour à partir des releases GitHub du mod co-op, p
   Les fichiers remplacés vont dans `launcher\backup` : bouton « Revenir à … ».
 - Hors ligne ou erreur GitHub : il lance simplement la version installée.
 - `Dekui.exe` est lancé avec `SDL_JOYSTICK_HIDAPI=0`.
+- Sans jeu à côté de `Dekui.exe` (ou si la ROM a disparu), il demande la ROM du joueur (« Choisir la ROM... »),
+  la vérifie comme Dekui (cartouche NCSD, Majora's Mask 3D USA, décryptée, Rev 1 par SHA-256) et la copie à côté.
+  Aucune ROM n'est fournie ni téléchargée.
 
 `launcher.ini` (facultatif, à côté) :
 
@@ -21,7 +24,7 @@ asset=Dekui-*-Windows-x64.zip
 skip=v0.2.0
 ```
 
-Ligne de commande (tests) : `--update` (installe sans fenêtre), `--rollback`, `--no-launch`.
+Ligne de commande (tests) : `--update` (installe sans fenêtre), `--rollback`, `--no-launch`, `--rom <fichier>`.
 Journal : `launcher\launcher.log`.
 
 Build : `powershell -ExecutionPolicy Bypass -File tools/mm3d/launcher/build_launcher.ps1`.

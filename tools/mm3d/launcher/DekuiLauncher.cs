@@ -296,6 +296,89 @@ class Updater {
     }
 }
 
+// The game Dekui plays: exactly one decrypted USA v1.1 game-card dump (.cci or .3ds) beside
+// Dekui.exe, or the older game\mm3d.cci (src/mm3d/game_folder.h). The player picks their own
+// dump; it is checked like Dekui does and copied beside Dekui.exe. No ROM ever ships.
+static class Game {
+    const string Hash = "9c756279e3ec00bb9009f92ca2e7b9ec8b1fcdfcd9de057658b209caa24323da";
+    const long PartitionSize = 654643200;
+    const ulong TitleId = 0x0004000000125500;
+
+    static bool Dump(string path) {
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        return ext == ".cci" || ext == ".3ds";
+    }
+    public static List<string> Found(string root) {
+        var list = Directory.GetFiles(root).Where(Dump).OrderBy(f => f, StringComparer.Ordinal).ToList();
+        if (list.Count == 0 && File.Exists(Path.Combine(root, "game", "mm3d.cci"))) list.Add(Path.Combine(root, "game", "mm3d.cci"));
+        return list;
+    }
+    // Empty when Dekui will find its game; otherwise what to tell the player.
+    public static string Missing(string root) {
+        var found = Found(root);
+        if (found.Count == 1) return "";
+        if (found.Count == 0) return "Le jeu est introuvable : choisis ta ROM de Majora's Mask 3D USA (v1.1).";
+        return "Il y a plusieurs ROM à côté de Dekui.exe (" + string.Join(", ", found.Select(Path.GetFileName)) + ") : garde-en une seule.";
+    }
+
+    // Empty when `path` is the supported game; otherwise why not, in French.
+    public static string Check(string path, Action<int> progress) {
+        if (!Dump(path)) return "Ce fichier n'est pas une ROM 3DS au format .3ds ou .cci.";
+        using (var f = File.OpenRead(path)) {
+            var header = new byte[512];
+            if (f.Read(header, 0, 512) != 512 || Encoding.ASCII.GetString(header, 0x100, 4) != "NCSD")
+                return "Ce fichier n'est pas une ROM de cartouche 3DS (.3ds/.cci).";
+            if (BitConverter.ToUInt64(header, 0x108) != TitleId)
+                return "Ce n'est pas Majora's Mask 3D version USA (autre jeu ou autre région).";
+            long based = (long)BitConverter.ToUInt32(header, 0x120) * 512, size = (long)BitConverter.ToUInt32(header, 0x124) * 512;
+            if (based < 512 || based + size > f.Length) return "La ROM est incomplète (copie coupée ?).";
+            var ncch = new byte[512];
+            f.Seek(based, SeekOrigin.Begin);
+            if (f.Read(ncch, 0, 512) != 512 || Encoding.ASCII.GetString(ncch, 0x100, 4) != "NCCH") return "La ROM est abîmée (pas de partition de jeu).";
+            if ((ncch[0x18F] & 0x04) == 0) return "La ROM est chiffrée : il faut une copie décryptée (decrypted) du jeu.";
+            if (size != PartitionSize) return "Ce n'est pas la version 1.1 (Rev 1) de Majora's Mask 3D USA.";
+            f.Seek(based, SeekOrigin.Begin);
+            using (var sha = SHA256.Create()) {
+                var buffer = new byte[1 << 20];
+                long left = size;
+                while (left > 0) {
+                    int n = f.Read(buffer, 0, (int)Math.Min(buffer.Length, left));
+                    if (n <= 0) return "Impossible de lire la ROM jusqu'au bout.";
+                    sha.TransformBlock(buffer, 0, n, null, 0);
+                    left -= n;
+                    progress((int)(80 * (size - left) / size));
+                }
+                sha.TransformFinalBlock(buffer, 0, 0);
+                if (BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant() != Hash)
+                    return "Le contenu ne correspond pas à Majora's Mask 3D USA v1.1 décrypté (ROM modifiée ou version 1.0).";
+            }
+        }
+        return "";
+    }
+
+    // Checks `path` and copies it beside Dekui.exe; returns the error, or empty.
+    public static string Install(string root, string path, Action<int> progress) {
+        var error = Check(path, progress);
+        if (error.Length > 0) return error;
+        var target = Path.Combine(root, Path.GetFileName(path));
+        if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase)) return "";
+        var part = target + ".copie"; // not .3ds/.cci: Dekui never sees a half-copied game
+        using (var from = File.OpenRead(path))
+        using (var to = File.Create(part)) {
+            var buffer = new byte[1 << 20];
+            int n;
+            while ((n = from.Read(buffer, 0, buffer.Length)) > 0) {
+                to.Write(buffer, 0, n);
+                progress(80 + (int)(20 * from.Position / Math.Max(1, from.Length)));
+            }
+        }
+        if (File.Exists(target)) File.Delete(target);
+        File.Move(part, target);
+        progress(100);
+        return "";
+    }
+}
+
 class Window : Form {
     readonly Updater updater;
     readonly Label status = new Label { AutoSize = false, Dock = DockStyle.Top, Height = 48, Padding = new Padding(8), Font = new Font("Segoe UI", 10f) };
@@ -306,6 +389,8 @@ class Window : Form {
     readonly Button install = new Button { Text = "Installer la mise à jour", Width = 170, Height = 34, Visible = false };
     readonly Button skip = new Button { Text = "Ignorer cette version", Width = 150, Height = 34, Visible = false };
     readonly Button back = new Button { Text = "Revenir à la version précédente", Width = 210, Height = 34, Visible = false };
+    readonly Label game = new Label { AutoSize = false, Dock = DockStyle.Top, Height = 40, Padding = new Padding(8, 4, 8, 4), Font = new Font("Segoe UI", 10f, FontStyle.Bold), ForeColor = Color.Firebrick, Visible = false };
+    readonly Button rom = new Button { Text = "Choisir la ROM...", Width = 140, Height = 34, Visible = false };
     Release latest;
 
     public Window(Updater u) {
@@ -315,23 +400,62 @@ class Window : Form {
         StartPosition = FormStartPosition.CenterScreen;
         try { Icon = Icon.ExtractAssociatedIcon(Path.Combine(u.Root, "Dekui.exe")); } catch { }
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(6), FlowDirection = FlowDirection.LeftToRight };
-        buttons.Controls.AddRange(new Control[] { play, install, skip, check, back });
+        buttons.Controls.AddRange(new Control[] { play, rom, install, skip, check, back });
         Controls.Add(notes);
+        Controls.Add(game);
         Controls.Add(status);
         Controls.Add(bar);
         Controls.Add(buttons);
         u.Log = s => Ui(() => { status.Text = s; });
         u.Progress = p => Ui(() => { bar.Value = Math.Max(0, Math.Min(100, p)); });
-        play.Click += (s, e) => { if (updater.Launch()) Close(); };
+        play.Click += (s, e) => {
+            var missing = Game.Missing(updater.Root);
+            if (missing.Length > 0) {
+                if (Game.Found(updater.Root).Count == 0 &&
+                    MessageBox.Show(this, missing + "\r\n\r\nLa choisir maintenant ?", "Dekui", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes) PickRom();
+                else if (Game.Found(updater.Root).Count > 1) MessageBox.Show(this, missing, "Dekui", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (updater.Launch()) Close();
+        };
+        rom.Click += (s, e) => PickRom();
         check.Click += (s, e) => Check();
         install.Click += (s, e) => Run(() => updater.Install(latest), true);
         skip.Click += (s, e) => { updater.SaveSkip(latest.Tag); install.Visible = skip.Visible = false; status.Text = "La version " + latest.Tag + " est ignorée. Installée : " + TagText(updater.Installed) + "."; };
         back.Click += (s, e) => Run(() => updater.Rollback(), false);
-        Shown += (s, e) => Check();
+        Shown += (s, e) => { GameState(); Check(); };
     }
     static string TagText(string tag) { return tag.Length > 0 ? tag : "inconnue"; }
     void Ui(Action a) { if (InvokeRequired) BeginInvoke(a); else a(); }
-    void Busy(bool on) { play.Enabled = check.Enabled = install.Enabled = skip.Enabled = back.Enabled = !on; }
+    void Busy(bool on) { play.Enabled = check.Enabled = install.Enabled = skip.Enabled = back.Enabled = rom.Enabled = !on; }
+    void GameState() {
+        var missing = Game.Missing(updater.Root);
+        game.Text = missing;
+        game.Visible = missing.Length > 0;
+        rom.Visible = Game.Found(updater.Root).Count == 0;
+    }
+    void PickRom() {
+        string path;
+        using (var dialog = new OpenFileDialog { Title = "Choisis ta ROM de Majora's Mask 3D USA (v1.1, décryptée)", Filter = "ROM 3DS (*.3ds;*.cci)|*.3ds;*.cci|Tous les fichiers (*.*)|*.*" }) {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            path = dialog.FileName;
+        }
+        Busy(true);
+        status.Text = "Vérification de la ROM (quelques secondes)...";
+        new Thread(() => {
+            string error;
+            try { error = Game.Install(updater.Root, path, p => updater.Progress(p)); } catch (Exception e) { error = "Copie impossible : " + e.Message; }
+            Ui(() => {
+                Busy(false);
+                GameState();
+                if (error.Length > 0) {
+                    status.Text = "ROM refusée.";
+                    updater.Log("ROM refusée (" + Path.GetFileName(path) + ") : " + error);
+                    MessageBox.Show(this, error, "ROM refusée", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                } else updater.Log("ROM vérifiée et installée : " + Path.GetFileName(path) + ". Tu peux jouer.");
+            });
+        }) { IsBackground = true }.Start();
+    }
     void Refresh2() {
         var previous = updater.Previous;
         back.Visible = previous.Length > 0;
@@ -382,6 +506,15 @@ static class Program {
         Action<string> write = s => { try { File.AppendAllText(log, DateTime.Now.ToString("s") + " " + s + Environment.NewLine); } catch { } };
         try { if (File.Exists(log) && new FileInfo(log).Length > 1000000) File.Delete(log); } catch { }
         try { var aside = Process.GetCurrentProcess().MainModule.FileName + ".old"; if (File.Exists(aside)) File.Delete(aside); } catch { }
+        var romAt = Array.IndexOf(args, "--rom");
+        if (romAt >= 0 && romAt + 1 < args.Length) {
+            Console.WriteLine("avant : " + (Game.Missing(root).Length > 0 ? Game.Missing(root) : "jeu trouvé"));
+            string error;
+            try { error = Game.Install(root, args[romAt + 1], p => { }); } catch (Exception e) { error = "Copie impossible : " + e.Message; }
+            Console.WriteLine(error.Length > 0 ? "ROM refusée : " + error : "ROM installée.");
+            Console.WriteLine("après : " + (Game.Missing(root).Length > 0 ? Game.Missing(root) : "jeu trouvé"));
+            return error.Length > 0 ? 1 : 0;
+        }
         if (args.Contains("--update") || args.Contains("--rollback")) {
             updater.Log = s => { write(s); Console.WriteLine(s); };
             var ok = true;
@@ -393,7 +526,11 @@ static class Program {
                 else if (!updater.Newer(r)) updater.Log("À jour (" + r.Tag + ").");
                 else ok = updater.Install(r);
             }
-            if (!args.Contains("--no-launch")) updater.Launch();
+            if (!args.Contains("--no-launch")) {
+                var missing = Game.Missing(updater.Root);
+                if (missing.Length > 0) updater.Log(missing);
+                else updater.Launch();
+            }
             return ok ? 0 : 1;
         }
         Application.EnableVisualStyles();
